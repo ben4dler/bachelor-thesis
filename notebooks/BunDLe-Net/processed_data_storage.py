@@ -5,7 +5,7 @@ from preprocess import Preprocessor
 from data_reader import DataReader
 
 
-class ProcessedDataStroage:
+class ProcessedDataStorage:
     def __init__(self):
         self.PROJECT_ROOT = Path.cwd().resolve()
         while not (self.PROJECT_ROOT / "data" / "raw" / "ds005363-download").is_dir():
@@ -21,7 +21,7 @@ class ProcessedDataStroage:
         self.data_reader = DataReader()
         self.preprocessor = Preprocessor()
 
-    def preprocess_and_save_subjects_from_range(self, subjects_range):
+    def preprocess_and_save_subjects_from_range(self, subjects_range, use_filter=True, use_ica=True, use_autoreject=True):
         for sub in subjects_range:
             subject = sub + 100
             if subject == 106:
@@ -31,21 +31,18 @@ class ProcessedDataStroage:
                 subject=str(subject),
             )
         
-            self.preprocessor.run_pipeline(raw, use_filter=True, use_ica=True, use_autoreject=True)
+            self.preprocessor.run_pipeline(raw, use_filter=use_filter,use_ica=use_ica, use_autoreject=use_autoreject)
+            del raw            
 
-            del raw
+            epochs = self.preprocessor.epochs
+            X = epochs.get_data()
+            labels, category_per_epoch = self.preprocessor.create_labels_for_epochs(epochs)
+            image_numbers = self.preprocessor.image_numbers
+            fold_ids = self.preprocessor.split_train_test(epochs, category_per_epoch, image_numbers)
 
-            epochs_train, epochs_test = self.preprocessor.split_train_test()
+            self.save_subject(subject, X.astype(np.float32), labels=labels, category_per_epoch=category_per_epoch, image_numbers=image_numbers, fold_ids = fold_ids)
 
-            X_train, X_test = self.preprocessor.scale(epochs_train.get_data(), epochs_test.get_data())
-            
-            labels_train, category_per_epoch_train = self.preprocessor.create_labels_for_epochs(epochs_train)    # Form (1638, 120)
-            
-            labels_test,category_per_epoch_test = self.preprocessor.create_labels_for_epochs(epochs_test)      # Form (410, 120)
-            
-            self.save_subject(subject, {"X_train": X_train, "X_test": X_test, "labels_train": labels_train, "labels_test": labels_test, "category_per_epoch_train": category_per_epoch_train, "category_per_epoch_test": category_per_epoch_test})
-
-    def read_subjects_from_range(self, subjects_range):
+    def read_subjects_from_range(self, subjects_range, fold=0):
         X_train = []
         X_test = []
         labels_train = []
@@ -58,12 +55,21 @@ class ProcessedDataStroage:
             if subject == 106:
                 continue
             values = self.load_subject(subject)
-            X_train.append(values[0])
-            X_test.append(values[1])
-            labels_train.append(values[2])
-            labels_test.append(values[3])
-            category_per_epoch_all_subs_train.append(values[4])
-            category_per_epoch_all_subs_test.append(values[5])
+            X = values[0]
+            labels = values[1]
+            categories = values[2]
+            fold_ids = values[3]
+            test_mask = fold_ids == fold
+            train_mask = ~test_mask
+
+            X_sub_train, X_sub_test = self.preprocessor.scale(X[train_mask], X[test_mask])
+
+            X_train.append(X_sub_train)
+            X_test.append(X_sub_test)
+            labels_train.append(labels[train_mask])
+            labels_test.append(labels[test_mask])
+            category_per_epoch_all_subs_train.append(categories[train_mask])
+            category_per_epoch_all_subs_test.append(categories[test_mask])
 
         X_train = np.concatenate(X_train, axis=0)
         X_test = np.concatenate(X_test, axis=0)
@@ -74,59 +80,29 @@ class ProcessedDataStroage:
 
         return X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, category_per_epoch_all_subs_test
 
-    def save_subject(self, subject, arrays):
+    def save_subject(self, subject, X, labels, category_per_epoch, image_numbers, fold_ids):
         subject = f"sub-{subject}"
-        
-        filename = f"{subject}_X_train"
-        completeName = os.path.join(self.DIRECTORY, filename+".npy")
-        np.save(completeName, arrays.get("X_train"))
+        completeName = os.path.join(self.DIRECTORY, subject+".npz")
 
-        filename = f"{subject}_X_test"
-        completeName = os.path.join(self.DIRECTORY, filename+".npy")
-        np.save(completeName, arrays.get("X_test"))
-
-        filename = f"{str(subject)}_labels_train"
-        completeName = os.path.join(self.DIRECTORY, filename+".npy")
-        np.save(completeName, arrays.get("labels_train"))
-
-        filename = f"{str(subject)}_labels_test"
-        completeName = os.path.join(self.DIRECTORY, filename+".npy") 
-        np.save(completeName, arrays.get("labels_test"))
-
-        filename = f"{str(subject)}_category_per_epoch_train"
-        completeName = os.path.join(self.DIRECTORY, filename+".npy") 
-        np.save(completeName, arrays.get("category_per_epoch_train"))
-
-        filename = f"{str(subject)}_category_per_epoch_test"
-        completeName = os.path.join(self.DIRECTORY, filename+".npy") 
-        np.save(completeName, arrays.get("category_per_epoch_test"))
+        np.savez(
+            completeName,
+            X=X.astype(np.float32),                 # (n_epochs, 64, t) – unscaled!
+            labels=labels,                          # (n_epochs, t)
+            category_per_epoch=category_per_epoch,  # (n_epochs,)
+            image_numbers=image_numbers,            # (n_epochs,)
+            fold_ids=fold_ids,                      # (n_epochs,)
+        )
 
     def load_subject(self, subject): 
-        subject = f"sub-{subject}"
 
-        filename = f"{subject}_X_train"
-        completeName = os.path.join(self.DIRECTORY, filename+".npy")
-        X_train = np.load(completeName, "r")
+        filename = f"sub-{subject}"
+        completeName = os.path.join(self.DIRECTORY, filename+".npz")
 
-        filename = f"{subject}_X_test"
-        completeName = os.path.join(self.DIRECTORY, filename+".npy")
-        X_test = np.load(completeName, "r")
-
-        filename = f"{subject}_labels_train"
-        completeName = os.path.join(self.DIRECTORY, filename+".npy")
-        labels_train = np.load(completeName, "r")
-
-        filename = f"{subject}_labels_test"
-        completeName = os.path.join(self.DIRECTORY, filename+".npy")
-        labels_test = np.load(completeName, "r")
-
-        filename = f"{subject}_category_per_epoch_train"
-        completeName = os.path.join(self.DIRECTORY, filename+".npy")
-        category_per_epoch_train = np.load(completeName, "r")
-
-        filename = f"{subject}_category_per_epoch_test"
-        completeName = os.path.join(self.DIRECTORY, filename+".npy")
-        category_per_epoch_test = np.load(completeName, "r")
+        data = np.load(completeName)
+        X = data["X"]
+        labels = data["labels"]
+        categories = data["category_per_epoch"]
+        fold_ids = data["fold_ids"]
 
 
-        return X_train, X_test, labels_train, labels_test, category_per_epoch_train, category_per_epoch_test
+        return X, labels, categories, fold_ids

@@ -15,8 +15,9 @@ from plot import (
     plot_recurrence,
     plotting_neuronal_behavioural,
 )
-from processed_data_storage import ProcessedDataStroage
+from processed_data_storage import ProcessedDataStorage
 from preprocess import Preprocessor
+from sklearn.metrics import mean_squared_error
 
 state_names = [
     "keine Kategorie",
@@ -27,52 +28,23 @@ state_names = [
     "Catch",
 ]
 
-n_epochs = 5
+n_epochs = 80
+
 subjects_range = range(1, 2)
 
-processed_data_storage = ProcessedDataStroage()
+processed_data_storage = ProcessedDataStorage()
 preprocessor = Preprocessor()
 
 
 processed_data_storage.preprocess_and_save_subjects_from_range(subjects_range)
 X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, category_per_epoch_all_subs_test = processed_data_storage.read_subjects_from_range(subjects_range)
 
-number_of_epochs, number_of_channels, number_of_time_points = X_train.shape
-print(f"X_train shape: {X_train.shape}")
-print(f"Number of epochs: {number_of_epochs}")
-print(f"Number of channels: {number_of_channels}")
-
-# Alle Fensterpaare der Trainingsdaten (darauf wird trainiert)
-epoch_numbers, start_time_points = preprocessor.list_all_window_pairs(
-    number_of_epochs, number_of_time_points, preprocessor.WINDOW_LENGTH
-)
-
-# Alle Fensterpaare der Testdaten (werden nur ausgewertet, nie trainiert)
-number_of_test_epochs = X_test.shape[0]
-number_of_test_time_points = X_test.shape[2]
-test_epoch_numbers, test_start_time_points = preprocessor.list_all_window_pairs(
-    number_of_test_epochs, number_of_test_time_points, preprocessor.WINDOW_LENGTH
-)
-
-# Feste Zufallsauswahl an Trainingsfenstern, genauso viele wie Testfenster.
-# Auf dieser Auswahl messen wir nach jeder Trainingsepoche Loss und Genauigkeit
-# auf genau dieselbe Art wie auf den Testdaten.
-random_generator = np.random.default_rng(11)
-train_subset_indices = random_generator.choice(
-    len(epoch_numbers), size=len(test_epoch_numbers), replace=False
-)
-train_subset_epoch_numbers = epoch_numbers[train_subset_indices]
-train_subset_start_time_points = start_time_points[train_subset_indices]
-
-print(f"Trainingsfenster: {len(epoch_numbers)}, davon ausgewertet: {len(train_subset_epoch_numbers)}")
-print(f"Testfenster: {len(test_epoch_numbers)}")
-
 # Zufallswert (reines Raten) als Vergleichslinie.
 # Das Ziel eines Fensterpaares ist das Label am Index start + WINDOW_LENGTH,
 # also frühestens am Index WINDOW_LENGTH. Davor liegende Labels kommen als Ziel nie vor.
-target_labels_that_can_occur = labels_train[:, preprocessor.WINDOW_LENGTH:]
-target_categories = np.unique(target_labels_that_can_occur)
+target_categories = np.unique(labels_train[:, preprocessor.WINDOW_LENGTH:])
 number_of_target_categories = len(target_categories)
+
 chance_loss = np.log(number_of_target_categories)
 chance_accuracy = 1 / number_of_target_categories
 print(f"Kategorien, die als Ziel vorkommen: {target_categories}")
@@ -80,22 +52,46 @@ print(f"Raten ergibt Loss ln({number_of_target_categories}) = {chance_loss:.3f} 
 
 start_time_in_seconds = -0.2                      
 sampling_rate_in_hertz = 100                
-times = start_time_in_seconds + np.arange(number_of_time_points) / sampling_rate_in_hertz
+times = start_time_in_seconds + np.arange(X_train.shape[2]) / sampling_rate_in_hertz
 
 plotting_neuronal_behavioural(
     X_train, labels_train, state_names=state_names, max_epochs=20
 )
 plt.close("all")
 
-model = BunDLeNet(3)
-optimizer = tf.keras.optimizers.Adam(learning_rate=0.001)
-trainer = BunDLeTrainer(model, optimizer)
-random = np.random.default_rng(11)
+fold_scores = []
+history_per_fold = []
+all_losses = []
+for fold in range(4):
+    print(f"\n=== Fold {fold + 1}/4 ===")
+    X_train, X_test, labels_train, labels_test, cat_train, cat_test = (
+        processed_data_storage.read_subjects_from_range(subjects_range, fold=fold)
+    )
 
-bundle_trainer = BunDLeTrainer(model, optimizer)
-history_per_epoch, all_losses = bundle_trainer.train_model(X_train, labels_train, X_test, labels_test, epoch_numbers, start_time_points, random, n_epochs)
+    epoch_numbers, start_time_points = preprocessor.list_all_window_pairs(
+        X_train.shape[0], X_train.shape[2], preprocessor.WINDOW_LENGTH
+    )
 
-plot_loss(history_per_epoch, all_losses, chance_loss, number_of_target_categories, chance_accuracy, preprocessor.GAMMA)
+    model = BunDLeNet(3)
+    optimizer = tf.keras.optimizers.Adam(learning_rate=0.009)
+    random = np.random.default_rng(11 + fold)
+
+    bundle_trainer = BunDLeTrainer(model, optimizer)
+    history_per_epoch_per_fold, all_losses_per_fold = bundle_trainer.train_model(
+        X_train,
+        labels_train,
+        X_test,
+        labels_test,
+        epoch_numbers,
+        start_time_points,
+        random,
+        n_epochs
+    )
+    history_per_fold.append(history_per_epoch_per_fold)
+    all_losses.append(all_losses_per_fold)
+
+mean_history = np.mean(history_per_fold, axis=0)
+plot_loss(mean_history, all_losses, chance_loss, number_of_target_categories, chance_accuracy, preprocessor.GAMMA)
 
 ### Projecting into latent space
 # tau wurde auf Fenstern der Form (WINDOW_LENGTH, Kanäle) trainiert, die innerhalb

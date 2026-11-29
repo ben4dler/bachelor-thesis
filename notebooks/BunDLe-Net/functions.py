@@ -1,6 +1,4 @@
 import sys
-from data_reader import DataReader
-
 sys.path.append(r"../")
 import numpy as np
 import tensorflow as tf
@@ -8,8 +6,7 @@ from tensorflow.keras.models import Model
 from tensorflow.keras import layers
 from sklearn.neighbors import NearestNeighbors
 from sklearn.model_selection import KFold
-from preprocess import Preprocessor
-from processed_data_storage import ProcessedDataStroage
+from processed_data_storage import ProcessedDataStorage
 
 #########################################
 ############## Loading Data #############
@@ -18,33 +15,27 @@ from processed_data_storage import ProcessedDataStroage
 
 class Database:
     """
-    Loading neuronal and behavioural data from matlab files
-
-    Attributes:
-        data_set_no (int): The number of the data set.
-        states (numpy.ndarray): A single array of states, where each number corresponds to a behaviour.
-        state_names (list): List of state names.
-        neuron_traces (numpy.ndarray): Array of neuron traces.
-        neuron_names (numpy.ndarray): Array of neuron names.
-        fps (float): Frames per second.
-
-    Methods:
-        exclude_neurons: Excludes specified neurons from the database.
-        categorise_neurons: Categorises neurons based on whether it is sensory,
-                            inter or motor neuron.
-
+        subjects_range (range): Range of subject indices to load.
+        X_train (numpy.ndarray): Training EEG epochs.
+        X_test (numpy.ndarray): Test EEG epochs.
+        labels_train (numpy.ndarray): Per-timepoint training labels.
+        labels_test (numpy.ndarray): Per-timepoint test labels.
+        category_per_epoch_train (numpy.ndarray): Per-epoch training categories.
+        category_per_epoch_test (numpy.ndarray): Per-epoch test categories.
     """
 
-    def __init__(self):
-        data_reader = DataReader()
-        subjects_range = range(1, 3)
-
-        processed_data_storage = ProcessedDataStroage()
-        preprocessor = Preprocessor()
-
-
-        processed_data_storage.preprocess_and_save_subjects_from_range(subjects_range)
-        X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, category_per_epoch_all_subs_test = processed_data_storage.read_subjects_from_range(subjects_range)
+    def __init__(self, subjects_range=range(1, 3)):
+        self.subjects_range = subjects_range
+        self.processed_data_storage = ProcessedDataStorage()
+        self.processed_data_storage.preprocess_and_save_subjects_from_range(subjects_range)
+        (
+            self.X_train,
+            self.X_test,
+            self.labels_train,
+            self.labels_test,
+            self.category_per_epoch_train,
+            self.category_per_epoch_test,
+        ) = self.processed_data_storage.read_subjects_from_range(subjects_range)
         
 
 
@@ -151,9 +142,11 @@ class BunDLeNet(Model):
         self.latent_dim = latent_dim
         self.tau = tf.keras.Sequential(
             [
+                layers.Dense(16, activation="relu"),
                 layers.Flatten(),
-                layers.Dense(50, activation="relu"),
+                layers.Dense(units=50, activation="relu"),
                 layers.Dense(30, activation="relu"),
+                layers.Dropout(0.3),
                 layers.Dense(25, activation="relu"),
                 layers.Dense(10, activation="relu"),
                 layers.Dense(latent_dim, activation="linear"),

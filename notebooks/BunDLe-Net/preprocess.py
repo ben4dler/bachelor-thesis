@@ -1,4 +1,7 @@
 import mne
+from mne.decoding import UnsupervisedSpatialFilter
+from sklearn.decomposition import PCA
+from sklearn.model_selection import StratifiedGroupKFold
 import autoreject
 import numpy as np
 from epoch_creator import get_categories, get_events, create_event_ids, create_epochs
@@ -27,7 +30,7 @@ class Preprocessor:
             self.ica(raw)
         self.create_epochs(raw)
         if use_autoreject:
-           self.autoreject(raw)
+           self.autoreject()
 
     def filter(self, raw):
         raw.load_data()
@@ -36,12 +39,25 @@ class Preprocessor:
         print(f"Successfully filtered the data.")
         return raw
 
-    def ica(self, raw):
-        ica = mne.preprocessing.ICA(n_components=20)
-        ica.fit(raw)
+
+    def ica(self, raw, eog_channels=("Fp1", "Fp2")):
         raw.load_data()
+        fit_raw = (
+            raw
+            if raw.info["highpass"] >= 1.0
+            else raw.copy().filter(l_freq=1.0, h_freq=None)
+        )
+        ica = mne.preprocessing.ICA(n_components=20, random_state=11)
+        ica.fit(fit_raw)
+        if len(mne.pick_types(fit_raw.info, eog=True)) > 0:
+            eog_indices, _ = ica.find_bads_eog(fit_raw)
+        else:
+            proxy_channels = [ch for ch in eog_channels if ch in fit_raw.ch_names]
+            eog_indices, _ = ica.find_bads_eog(fit_raw, ch_name=proxy_channels)
+        ica.exclude = sorted(set(eog_indices))
         ica.apply(raw)
         print(f"Successfully ran ICA on the data.")
+        print(f"Successfully ran ICA on the data. Excluded EOG components: {ica.exclude}")
         return raw
 
     def create_epochs(self, raw):
@@ -55,7 +71,7 @@ class Preprocessor:
         self.epochs = create_epochs(raw, self.events_arr, self.event_ids)
         self.epochs.resample(100)
 
-    def autoreject(self, raw):
+    def autoreject(self):
 
         """ar = autoreject.AutoReject(n_interpolate=[1, 4], random_state=11,
                                 n_jobs=-1, verbose=True)     
@@ -75,33 +91,28 @@ class Preprocessor:
         B[:, epochs.times >= 0] = cat[:, None]
         return B
 
-    def split_train_test(self):
+    def split_train_test(self, epochs, labels, image_numbers):
+        fold_ids = np.empty(len(epochs), dtype=np.int32)
+        cv = StratifiedGroupKFold(n_splits=4, shuffle=True, random_state=11)
 
-        n_train = int(0.8 * len(self.epochs))
-        rng = np.random.default_rng(11)
-        fit_idx = rng.choice(len(self.epochs), 200, replace=False)
-        idx = rng.permutation(len(self.epochs))
-
-        epochs_train = self.epochs[idx[:n_train]]
-        epochs_test = self.epochs[idx[n_train:]]
-
-        # X_train = epochs_train.get_data()
-        # X_test = epochs_test.get_data()
-
-        return epochs_train, epochs_test
+        for fold, (_, test_idx) in enumerate(cv.split(epochs, labels, groups=image_numbers)):
+            fold_ids[test_idx] = fold
+        print("CV done")
+        return fold_ids
 
     def scale(self, X_train, X_test):
         scaler = mne.decoding.Scaler(scalings="mean")
         X_train = scaler.fit_transform(X_train)
         X_test = scaler.transform(X_test)
+        print("Scaling successful")
         return X_train.astype(np.float32), X_test.astype(np.float32)
 
     def create_labels_for_epochs(self, epochs):
 
-        image_numbers = epochs.events[:, 2]
+        self.image_numbers = epochs.events[:, 2]
         
         category_per_epoch = (
-            image_numbers - 1
+            self.image_numbers - 1
         ) // self.NUMBER_OF_IMAGES_PER_CATEGORY + 1
         
         number_of_epochs = len(epochs)
