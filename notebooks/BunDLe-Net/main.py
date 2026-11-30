@@ -29,6 +29,7 @@ state_names = [
     "Catch",
 ]
 
+# TODO: PCA mit Tau vergleichen um zu schauen, ob die schlechte Accuracy an 3D liegt oder an BunDLe-Net
 
 N_EPOCHS = Hyperparameters.N_EPOCHS.value
 SUBJECTS_RANGE = Hyperparameters.SUBJECTS_RANGE.value
