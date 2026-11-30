@@ -6,7 +6,7 @@ from data_reader import DataReader
 
 
 class ProcessedDataStorage:
-    def __init__(self):
+    def __init__(self, preprocessor):
         self.PROJECT_ROOT = Path.cwd().resolve()
         while not (self.PROJECT_ROOT / "data" / "raw" / "ds005363-download").is_dir():
             if self.PROJECT_ROOT == self.PROJECT_ROOT.parent:
@@ -19,8 +19,8 @@ class ProcessedDataStorage:
         self.DIRECTORY = self.DATA/"processed"
         os.makedirs(self.DIRECTORY, exist_ok=True)
         self.data_reader = DataReader()
-        self.preprocessor = Preprocessor()
-
+        self.preprocessor = preprocessor
+        
     def preprocess_and_save_subjects_from_range(self, subjects_range, use_filter=True, use_ica=True, use_autoreject=True):
         for sub in subjects_range:
             subject = sub + 100

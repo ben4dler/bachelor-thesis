@@ -2,6 +2,7 @@ import tensorflow as tf
 from bundle_loss import bccdcc_loss
 from preprocess import Preprocessor
 import numpy as np
+from hyperparams import Hyperparameters
 
 class BunDLeTrainer:
     """Trainer for the BunDLe Net model.
@@ -13,11 +14,14 @@ class BunDLeTrainer:
         optimizer: Optimizer for model training.
     """
 
-    def __init__(self, model, optimizer):
+    def __init__(self, model, optimizer, preprocessor):
         self.model = model
         self.optimizer = optimizer
         self.behaviour_loss_function = tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True)
-        self.preprocessor = Preprocessor()
+        self.preprocessor = preprocessor
+        self.BATCH_SIZE = Hyperparameters.BATCH_SIZE.value
+        self.WINDOW_LENGTH = Hyperparameters.WINDOW_LENGTH.value
+        self.GAMMA = Hyperparameters.GAMMA.value
 
     def train_model(self,
         X_train,
@@ -35,21 +39,21 @@ class BunDLeTrainer:
 
         for training_epoch in range(n_epochs):
             shuffled_order = random.permutation(len(epoch_numbers))
-            for batch_start in range(0, len(shuffled_order), self.preprocessor.BATCH_SIZE):
-                selected_pairs = shuffled_order[batch_start : batch_start + self.preprocessor.BATCH_SIZE]
+            for batch_start in range(0, len(shuffled_order), self.BATCH_SIZE):
+                selected_pairs = shuffled_order[batch_start : batch_start + self.BATCH_SIZE]
 
                 window_pairs, target_labels = self.preprocessor.build_training_batch(
                     X_train,
                     labels_train,
                     epoch_numbers[selected_pairs],
                     start_time_points[selected_pairs],
-                    self.preprocessor.WINDOW_LENGTH,
+                    self.WINDOW_LENGTH,
                 )
 
                 markov_loss, behaviour_loss, total_loss = self._train_step(
                     tf.convert_to_tensor(window_pairs, dtype=tf.float32),
                     tf.convert_to_tensor(target_labels, dtype=tf.int64),
-                    gamma=self.preprocessor.GAMMA,
+                    gamma=self.GAMMA,
                 )
                 all_losses.append([float(markov_loss), float(behaviour_loss), float(total_loss)])
 
@@ -88,18 +92,11 @@ class BunDLeTrainer:
                 X_test, labels_test ):
         
         test_epoch_numbers, test_start_time_points = self.preprocessor.list_all_window_pairs(
-            number_of_test_epochs, number_of_test_time_points, self.preprocessor.WINDOW_LENGTH
+            number_of_test_epochs, number_of_test_time_points, self.WINDOW_LENGTH
         )
-
-        train_subset_indices = random.choice(
-        len(epoch_numbers), size=len(test_epoch_numbers), replace=False
-        )
-
-        train_subset_epoch_numbers = epoch_numbers[train_subset_indices]
-        train_subset_start_time_points = start_time_points[train_subset_indices]
 
         train_loss, train_accuracy = self._evaluate_windows(
-            model, X_train, labels_train, train_subset_epoch_numbers, train_subset_start_time_points
+            model, X_train, labels_train, epoch_numbers, start_time_points
         )
 
         test_loss, test_accuracy = self._evaluate_windows(
@@ -117,15 +114,15 @@ class BunDLeTrainer:
         number_of_correct_predictions = 0
         number_of_windows = len(epoch_numbers)
 
-        for batch_start in range(0, number_of_windows, self.preprocessor.BATCH_SIZE):
-            batch_end = batch_start + self.preprocessor.BATCH_SIZE
+        for batch_start in range(0, number_of_windows, self.BATCH_SIZE):
+            batch_end = batch_start + self.BATCH_SIZE
 
             window_pairs, target_labels = self.preprocessor.build_training_batch(
                 eeg_data,
                 labels,
                 epoch_numbers[batch_start:batch_end],
                 start_time_points[batch_start:batch_end],
-                self.preprocessor.WINDOW_LENGTH,
+                self.WINDOW_LENGTH,
             )
             target_labels = target_labels.astype(np.int64)
 

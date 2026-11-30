@@ -7,35 +7,6 @@ from tensorflow.keras import layers
 from sklearn.neighbors import NearestNeighbors
 from sklearn.model_selection import KFold
 from processed_data_storage import ProcessedDataStorage
-
-#########################################
-############## Loading Data #############
-#########################################
-
-
-class Database:
-    """
-        subjects_range (range): Range of subject indices to load.
-        X_train (numpy.ndarray): Training EEG epochs.
-        X_test (numpy.ndarray): Test EEG epochs.
-        labels_train (numpy.ndarray): Per-timepoint training labels.
-        labels_test (numpy.ndarray): Per-timepoint test labels.
-        category_per_epoch_train (numpy.ndarray): Per-epoch training categories.
-        category_per_epoch_test (numpy.ndarray): Per-epoch test categories.
-    """
-
-    def __init__(self, subjects_range=range(1, 3)):
-        self.subjects_range = subjects_range
-        self.processed_data_storage = ProcessedDataStorage()
-        self.processed_data_storage.preprocess_and_save_subjects_from_range(subjects_range)
-        (
-            self.X_train,
-            self.X_test,
-            self.labels_train,
-            self.labels_test,
-            self.category_per_epoch_train,
-            self.category_per_epoch_test,
-        ) = self.processed_data_storage.read_subjects_from_range(subjects_range)
         
 
 
@@ -144,11 +115,9 @@ class BunDLeNet(Model):
             [
                 layers.Dense(16, activation="relu"),
                 layers.Flatten(),
-                layers.Dense(units=50, activation="relu"),
-                layers.Dense(30, activation="relu"),
+                layers.Dense(32, activation="relu"),
                 layers.Dropout(0.3),
-                layers.Dense(25, activation="relu"),
-                layers.Dense(10, activation="relu"),
+                layers.Dense(16, activation="relu"),
                 layers.Dense(latent_dim, activation="linear"),
                 layers.GaussianNoise(0.05),
             ]
@@ -160,14 +129,14 @@ class BunDLeNet(Model):
         )
         self.predictor = tf.keras.Sequential([layers.Dense(5, activation="linear")])
 
-    def call(self, X):
+    def call(self, X, training=False):
         # Upper arm of commutativity diagram
-        Yt1_upper = self.tau(X[:, 1])
-        Bt1_upper = self.predictor(Yt1_upper)
+        Yt1_upper = self.tau(X[:, 1], training=training)
+        Bt1_upper = self.predictor(Yt1_upper, training=training)
 
         # Lower arm of commutativity diagram
-        Yt_lower = self.tau(X[:, 0])
-        Yt1_lower = Yt_lower + self.T_Y(Yt_lower)
+        Yt_lower = self.tau(X[:, 0], training=training)
+        Yt1_lower = Yt_lower + self.T_Y(Yt_lower, training=training)
 
         return Yt1_upper, Yt1_lower, Bt1_upper
 

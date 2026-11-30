@@ -18,6 +18,7 @@ from plot import (
 from processed_data_storage import ProcessedDataStorage
 from preprocess import Preprocessor
 from sklearn.metrics import mean_squared_error
+from hyperparams import Hyperparameters
 
 state_names = [
     "keine Kategorie",
@@ -28,21 +29,24 @@ state_names = [
     "Catch",
 ]
 
-n_epochs = 80
 
-subjects_range = range(1, 2)
-
-processed_data_storage = ProcessedDataStorage()
+N_EPOCHS = Hyperparameters.N_EPOCHS.value
+SUBJECTS_RANGE = Hyperparameters.SUBJECTS_RANGE.value
+BATCH_SIZE = Hyperparameters.BATCH_SIZE.value
+WINDOW_LENGTH = Hyperparameters.WINDOW_LENGTH.value
+GAMMA = Hyperparameters.GAMMA.value
+LEARNING_RATE = Hyperparameters.LEARNING_RATE.value
 preprocessor = Preprocessor()
+processed_data_storage = ProcessedDataStorage(preprocessor)
 
 
-processed_data_storage.preprocess_and_save_subjects_from_range(subjects_range)
-X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, category_per_epoch_all_subs_test = processed_data_storage.read_subjects_from_range(subjects_range)
+#processed_data_storage.preprocess_and_save_subjects_from_range(SUBJECTS_RANGE)
+X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, category_per_epoch_all_subs_test = processed_data_storage.read_subjects_from_range(SUBJECTS_RANGE)
 
 # Zufallswert (reines Raten) als Vergleichslinie.
 # Das Ziel eines Fensterpaares ist das Label am Index start + WINDOW_LENGTH,
 # also frühestens am Index WINDOW_LENGTH. Davor liegende Labels kommen als Ziel nie vor.
-target_categories = np.unique(labels_train[:, preprocessor.WINDOW_LENGTH:])
+target_categories = np.unique(labels_train[:, WINDOW_LENGTH:])
 number_of_target_categories = len(target_categories)
 
 chance_loss = np.log(number_of_target_categories)
@@ -64,19 +68,19 @@ history_per_fold = []
 all_losses = []
 for fold in range(4):
     print(f"\n=== Fold {fold + 1}/4 ===")
-    X_train, X_test, labels_train, labels_test, cat_train, cat_test = (
-        processed_data_storage.read_subjects_from_range(subjects_range, fold=fold)
+    X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, category_per_epoch_all_subs_test = (
+        processed_data_storage.read_subjects_from_range(SUBJECTS_RANGE, fold=fold)
     )
 
     epoch_numbers, start_time_points = preprocessor.list_all_window_pairs(
-        X_train.shape[0], X_train.shape[2], preprocessor.WINDOW_LENGTH
+        X_train.shape[0], X_train.shape[2], WINDOW_LENGTH
     )
 
     model = BunDLeNet(3)
-    optimizer = tf.keras.optimizers.Adam(learning_rate=0.009)
+    optimizer = tf.keras.optimizers.Adam(LEARNING_RATE)
     random = np.random.default_rng(11 + fold)
 
-    bundle_trainer = BunDLeTrainer(model, optimizer)
+    bundle_trainer = BunDLeTrainer(model, optimizer, preprocessor)
     history_per_epoch_per_fold, all_losses_per_fold = bundle_trainer.train_model(
         X_train,
         labels_train,
@@ -85,13 +89,14 @@ for fold in range(4):
         epoch_numbers,
         start_time_points,
         random,
-        n_epochs
+        N_EPOCHS
     )
     history_per_fold.append(history_per_epoch_per_fold)
     all_losses.append(all_losses_per_fold)
 
 mean_history = np.mean(history_per_fold, axis=0)
-plot_loss(mean_history, all_losses, chance_loss, number_of_target_categories, chance_accuracy, preprocessor.GAMMA)
+mean_all_losses = np.mean(all_losses, axis=0)
+plot_loss(mean_history, mean_all_losses, chance_loss, number_of_target_categories, chance_accuracy, GAMMA)
 
 ### Projecting into latent space
 # tau wurde auf Fenstern der Form (WINDOW_LENGTH, Kanäle) trainiert, die innerhalb
@@ -114,7 +119,7 @@ def project_epochs(model, eeg_data, window_length, epochs_per_batch=64):
     return Y
 
 
-window_length = preprocessor.WINDOW_LENGTH
+window_length = WINDOW_LENGTH
 Y_train = project_epochs(model, X_train, window_length)
 Y_test = project_epochs(model, X_test, window_length)
 B_train = labels_train[:, window_length - 1:].astype(int)

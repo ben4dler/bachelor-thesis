@@ -14,9 +14,6 @@ class Preprocessor:
     def __init__(self, number_of_categories=None):
         self.NUMBER_OF_IMAGES_PER_CATEGORY = 16
         self.LABEL_BEFORE_IMAGE_ONSET = 0
-        self.BATCH_SIZE = 1024
-        self.GAMMA = 0.7
-        self.WINDOW_LENGTH = 15
         self.number_of_categories = number_of_categories
 
     # TODO: Implement PCA and compare before and after; check creations of epochs with official mne doc. https://mne.tools/stable/auto_examples/decoding/decoding_unsupervised_spatial_filter.html
@@ -83,13 +80,6 @@ class Preprocessor:
         self.epochs = self.epochs.drop_bad(reject=reject)
 
         print("Autoreject complete.")
-
-    def make_B(self, epochs):
-        codes = epochs.events[:, 2]
-        cat = (codes - 1) // 16 + 1  # 1=face, 2=animal, 3=place, 4=object
-        B = np.zeros((len(epochs), len(epochs.times)), dtype=int)
-        B[:, epochs.times >= 0] = cat[:, None]
-        return B
 
     def split_train_test(self, epochs, labels, image_numbers):
         fold_ids = np.empty(len(epochs), dtype=np.int32)
