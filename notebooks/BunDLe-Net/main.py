@@ -50,11 +50,6 @@ X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, c
 target_categories = np.unique(labels_train[:, WINDOW_LENGTH:])
 number_of_target_categories = len(target_categories)
 
-chance_loss = np.log(number_of_target_categories)
-chance_accuracy = 1 / number_of_target_categories
-print(f"Kategorien, die als Ziel vorkommen: {target_categories}")
-print(f"Raten ergibt Loss ln({number_of_target_categories}) = {chance_loss:.3f} und Genauigkeit {chance_accuracy:.2f}")
-
 start_time_in_seconds = -0.2                      
 sampling_rate_in_hertz = 100                
 times = start_time_in_seconds + np.arange(X_train.shape[2]) / sampling_rate_in_hertz
@@ -64,14 +59,23 @@ plotting_neuronal_behavioural(
 )
 plt.close("all")
 
+total_counts = 0
+chance_loss = 0
+chance_accuracy = 0
+
 fold_scores = []
 history_per_fold = []
 all_losses = []
+
 for fold in range(4):
     print(f"\n=== Fold {fold + 1}/4 ===")
     X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, category_per_epoch_all_subs_test = (
         processed_data_storage.read_subjects_from_range(SUBJECTS_RANGE, fold=fold)
     )
+
+    targets = labels_test[:, WINDOW_LENGTH:]
+    _, counts = np.unique(targets, return_counts=True)
+    total_counts += counts
 
     epoch_numbers, start_time_points = preprocessor.list_all_window_pairs(
         X_train.shape[0], X_train.shape[2], WINDOW_LENGTH
@@ -95,8 +99,14 @@ for fold in range(4):
     history_per_fold.append(history_per_epoch_per_fold)
     all_losses.append(all_losses_per_fold)
 
+
+probs = total_counts / total_counts.sum()
+chance_loss = -np.sum(probs * np.log(probs))
+chance_accuracy = np.max(probs)
+
 mean_history = np.mean(history_per_fold, axis=0)
-mean_all_losses = np.mean(all_losses, axis=0)
+min_len = min(len(fold_losses) for fold_losses in all_losses)
+mean_all_losses = np.mean([fold_losses[:min_len] for fold_losses in all_losses], axis=0)
 plot_loss(mean_history, mean_all_losses, chance_loss, number_of_target_categories, chance_accuracy, GAMMA)
 
 ### Projecting into latent space

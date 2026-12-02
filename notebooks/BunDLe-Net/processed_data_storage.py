@@ -1,7 +1,6 @@
 import numpy as np
 import os
 from pathlib import Path
-from preprocess import Preprocessor
 from data_reader import DataReader
 
 
@@ -52,7 +51,7 @@ class ProcessedDataStorage:
 
         for sub in subjects_range:
             subject = sub + 100
-            if subject == 106:
+            if subject == 106: #Subject 106 doesnt work right now
                 continue
             values = self.load_subject(subject)
             X = values[0]
