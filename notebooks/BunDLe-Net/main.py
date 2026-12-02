@@ -17,7 +17,6 @@ from plot import (
 )
 from processed_data_storage import ProcessedDataStorage
 from preprocess import Preprocessor
-from sklearn.metrics import mean_squared_error
 from hyperparams import Hyperparameters
 
 state_names = [
