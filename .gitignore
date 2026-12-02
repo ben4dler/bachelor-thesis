@@ -73,12 +73,9 @@ Desktop.ini
 /LaTeX/build/
 theory/LaTeX/main.aux
 theory/LaTeX/main.fdb_latexmk
-.gitignore
 theory/LaTeX/main.synctex.gz
 theory/LaTeX/main.fls
-theory/LaTeX/main.pdf
 logs/profile/plugins/profile/2026_10_26_19_36_17/ALL_HOSTS.op_stats_v2.pb
-.gitignore
 logs/profile/plugins/profile/2026_10_26_19_36_17/.cached_tools.json
 logs/profile/plugins/profile/2026_10_26_19_36_17/cache_version.txt
 logs/profile/plugins/profile/2026_10_26_19_36_17/DESKTOP-6VIIC2A.metadata.SSTABLE
@@ -86,3 +83,5 @@ logs/profile/plugins/profile/2026_10_26_19_36_17/DESKTOP-6VIIC2A.SSTABLE
 logs/profile/plugins/profile/2026_10_26_19_36_17/DESKTOP-6VIIC2A.trie.SSTABLE
 logs/profile/plugins/profile/2026_10_26_19_36_17/DESKTOP-6VIIC2A.xplane.pb
 logs/profile/plugins/profile/2026_10_26_19_36_17/NO_MODULE.hlo_proto.pb
+artifacts/eeg-window-explainer.html
+theory/LaTeX/*.pdf
