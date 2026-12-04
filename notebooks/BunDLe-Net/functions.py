@@ -6,89 +6,6 @@ from tensorflow.keras.models import Model
 from tensorflow.keras import layers
 from sklearn.neighbors import NearestNeighbors
 from sklearn.model_selection import KFold
-        
-
-
-########################################################
-##########  Preparing the data for BunDLe Net ##########
-########################################################
-
-
-def prep_data(X, B, win=15):
-    """
-    Prepares the data for the BundleNet algorithm by formatting the input neuronal and behavioral traces.
-
-    Parameters:
-        X : np.ndarray
-            Raw neuronal traces of shape (t, n), where n is the number of neurons and t is the number of time steps.
-        B : np.ndarray
-            Raw behavioral traces of shape (t,), representing the behavioral data corresponding to the neuronal
-            traces.
-        win : int, optional
-            Length of the window to feed as input to the algorithm. If win > 1, a slice of the time series is used
-            as input.
-
-    Returns:
-        X_paired : np.ndarray
-            Paired neuronal traces of shape (m, 2, win, n), where m is the number of paired windows,
-            2 represents the current and next time steps, win is the length of each window,
-            and n is the number of neurons.
-        B_1 : np.ndarray
-            Behavioral traces corresponding to the next time step, of shape (m,). Each value represents
-            the behavioral data corresponding to the next time step in the paired neuronal traces.
-
-    """
-    if win < 1 or len(X) <= win:
-        raise ValueError("X must contain more samples than the positive window length.")
-    if len(X) != len(B):
-        raise ValueError("X and B must have the same number of samples.")
-    # Read-only views share the original recording, including overlapping pairs.
-    windows = np.lib.stride_tricks.sliding_window_view(
-        X, window_shape=win + 1, axis=0
-    ).transpose(0, 2, 1)
-    X_paired = np.lib.stride_tricks.sliding_window_view(
-        windows, window_shape=win, axis=1
-    ).transpose(0, 1, 3, 2)
-    B_1 = B[win:]
-
-    return X_paired, B_1
-
-
-def timeseries_train_test_split(X_paired, B_1):
-    """
-    Perform a train-test split for time series data without shuffling, based on a specific fold.
-
-    Parameters:
-        X_paired : np.ndarray
-            Paired neuronal traces of shape (m, 2, win, n), where m is the number of paired windows,
-            2 represents the current and next time steps, win-1 is the length of each window excluding the last time
-            step,and n is the number of neurons.
-        B_1 : np.ndarray
-            Behavioral traces corresponding to the next time step, of shape (m,). Each value represents the behavioral
-            data corresponding to the next time step in the paired neuronal traces.
-
-    Returns:
-        X_train : np.ndarray
-            Training set of paired neuronal traces, of shape (m_train, 2, win, n), where m_train is the number of
-            paired windows in the training set.
-        X_test : np.ndarray
-            Test set of paired neuronal traces, of shape (m_test, 2, win, n), where m_test is the number of paired
-            windows in the test set.
-        B_train_1 : np.ndarray
-            Behavioral traces corresponding to the next time step in the training set, of shape (m_train,).
-        B_test_1 : np.ndarray
-            Behavioral traces corresponding to the next time step in the test set, of shape (m_test,).
-
-    """
-    # Train test split
-    kf = KFold(n_splits=7)
-    for i, (train_index, test_index) in enumerate(kf.split(X_paired)):
-        if i == 4:
-            # Train test split based on a fold
-            X_train, X_test = X_paired[train_index], X_paired[test_index]
-            B_train_1, B_test_1 = B_1[train_index], B_1[test_index]
-
-            return X_train, X_test, B_train_1, B_test_1
 
 
 #################################################################
@@ -167,6 +84,70 @@ def hits_at_rank(rank, Y_test, Y_pred):
     return np.mean(np.linalg.norm(Y_pred - Y_test, axis=1) < distances[:, -1])
 
 
+def list_all_window_pairs(
+    number_of_epochs, number_of_time_points, window_length
+):
+
+    number_of_start_points_per_epoch = number_of_time_points - window_length
+
+    epoch_numbers = []
+    start_time_points = []
+    for epoch_number in range(number_of_epochs):
+        for start_time_point in range(number_of_start_points_per_epoch):
+            epoch_numbers.append(epoch_number)
+            start_time_points.append(start_time_point)
+
+    return np.array(epoch_numbers), np.array(start_time_points)
+
+def build_window_features( eeg_data, window_length):
+    """Rohfenster als Features für einen SlidingEstimator.
+
+    Nimmt pro Startpunkt dasselbe Fenster, das tau sieht (das zweite Fenster
+    aus build_training_batch: start + 1 ... start + window_length) und legt
+    Kanäle und Zeit zu einem Feature-Vektor zusammen.
+
+    Eingabe:  (Epochen, Kanäle, Zeitpunkte)
+    Rückgabe: (Epochen, Kanäle * window_length, Zeitpunkte - window_length)
+    Die letzte Achse hat damit genau so viele Positionen wie die tau-Werte,
+    und Position p gehört zum Zeitpunkt times[window_length + p].
+    """
+    number_of_epochs, number_of_channels, number_of_time_points = eeg_data.shape
+    number_of_start_points = number_of_time_points - window_length
+
+    windows = []
+    for start_time_point in range(number_of_start_points):
+        second_window = eeg_data[
+            :, :, start_time_point + 1 : start_time_point + window_length + 1
+        ]
+        windows.append(
+            second_window.reshape(number_of_epochs, number_of_channels * window_length)
+        )
+
+    return np.stack(windows, axis=2)
+
+def build_training_batch(
+    eeg_data, labels, epoch_numbers, start_time_points, window_length
+):
+
+    window_pairs = []
+    target_labels = []
+
+    for epoch_number, start_time_point in zip(epoch_numbers, start_time_points):
+        one_epoch = eeg_data[epoch_number].T  # Form (Zeitpunkte, Kanäle)
+
+        first_window = one_epoch[
+            start_time_point : start_time_point + window_length
+        ]
+        second_window = one_epoch[
+            start_time_point + 1 : start_time_point + window_length + 1
+        ]
+
+        window_pairs.append(np.stack([first_window, second_window]))
+
+        last_time_point_of_second_window = start_time_point + window_length
+        target_labels.append(labels[epoch_number, last_time_point_of_second_window])
+
+    return np.array(window_pairs, dtype=np.float32), np.array(target_labels)
 
 # def exclude_neurons(self, exclude_neurons):
 #     """

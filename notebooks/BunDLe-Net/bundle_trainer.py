@@ -3,6 +3,7 @@ from bundle_loss import bccdcc_loss
 from preprocess import Preprocessor
 import numpy as np
 from hyperparams import Hyperparameters
+from functions import list_all_window_pairs, build_window_features, build_training_batch
 
 class BunDLeTrainer:
     """Trainer for the BunDLe Net model.
@@ -42,7 +43,7 @@ class BunDLeTrainer:
             for batch_start in range(0, len(shuffled_order), self.BATCH_SIZE):
                 selected_pairs = shuffled_order[batch_start : batch_start + self.BATCH_SIZE]
 
-                window_pairs, target_labels = self.preprocessor.build_training_batch(
+                window_pairs, target_labels = build_training_batch(
                     X_train,
                     labels_train,
                     epoch_numbers[selected_pairs],
@@ -91,7 +92,7 @@ class BunDLeTrainer:
                 X_train, labels_train, 
                 X_test, labels_test ):
         
-        test_epoch_numbers, test_start_time_points = self.preprocessor.list_all_window_pairs(
+        test_epoch_numbers, test_start_time_points = list_all_window_pairs(
             number_of_test_epochs, number_of_test_time_points, self.WINDOW_LENGTH
         )
 
@@ -117,7 +118,7 @@ class BunDLeTrainer:
         for batch_start in range(0, number_of_windows, self.BATCH_SIZE):
             batch_end = batch_start + self.BATCH_SIZE
 
-            window_pairs, target_labels = self.preprocessor.build_training_batch(
+            window_pairs, target_labels = build_training_batch(
                 eeg_data,
                 labels,
                 epoch_numbers[batch_start:batch_end],

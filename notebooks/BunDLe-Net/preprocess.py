@@ -20,7 +20,7 @@ class Preprocessor:
     # CAR - Spatial filtering 
     # Normalize
     
-    def run_pipeline(self, raw, use_filter=True, use_ica=True, use_autoreject=True):
+    def run_pipeline(self, raw, use_filter=True, use_ica=False, use_autoreject=False):
         if use_filter:
             self.filter(raw)
         if use_ica:
@@ -31,8 +31,7 @@ class Preprocessor:
 
     def filter(self, raw):
         raw.load_data()
-        raw.filter(l_freq=1, h_freq=None)
-        raw.notch_filter(np.arange(50,251,50))
+        raw.notch_filter(freqs=50)
         print(f"Successfully filtered the data.")
         return raw
 
@@ -66,7 +65,7 @@ class Preprocessor:
         self.event_ids = create_event_ids(self.event_dict, self.categories)
 
         self.epochs = create_epochs(raw, self.events_arr, self.event_ids)
-        self.epochs.resample(100)
+        self.epochs.resample(200)
 
     def autoreject(self):
 
@@ -121,67 +120,4 @@ class Preprocessor:
 
         return labels.astype(np.float32), category_per_epoch
 
-    def list_all_window_pairs(
-        self, number_of_epochs, number_of_time_points, window_length
-    ):
 
-        number_of_start_points_per_epoch = number_of_time_points - window_length
-
-        epoch_numbers = []
-        start_time_points = []
-        for epoch_number in range(number_of_epochs):
-            for start_time_point in range(number_of_start_points_per_epoch):
-                epoch_numbers.append(epoch_number)
-                start_time_points.append(start_time_point)
-
-        return np.array(epoch_numbers), np.array(start_time_points)
-
-    def build_window_features(self, eeg_data, window_length):
-        """Rohfenster als Features für einen SlidingEstimator.
-
-        Nimmt pro Startpunkt dasselbe Fenster, das tau sieht (das zweite Fenster
-        aus build_training_batch: start + 1 ... start + window_length) und legt
-        Kanäle und Zeit zu einem Feature-Vektor zusammen.
-
-        Eingabe:  (Epochen, Kanäle, Zeitpunkte)
-        Rückgabe: (Epochen, Kanäle * window_length, Zeitpunkte - window_length)
-        Die letzte Achse hat damit genau so viele Positionen wie die tau-Werte,
-        und Position p gehört zum Zeitpunkt times[window_length + p].
-        """
-        number_of_epochs, number_of_channels, number_of_time_points = eeg_data.shape
-        number_of_start_points = number_of_time_points - window_length
-
-        windows = []
-        for start_time_point in range(number_of_start_points):
-            second_window = eeg_data[
-                :, :, start_time_point + 1 : start_time_point + window_length + 1
-            ]
-            windows.append(
-                second_window.reshape(number_of_epochs, number_of_channels * window_length)
-            )
-
-        return np.stack(windows, axis=2)
-
-    def build_training_batch(
-        self, eeg_data, labels, epoch_numbers, start_time_points, window_length
-    ):
-
-        window_pairs = []
-        target_labels = []
-
-        for epoch_number, start_time_point in zip(epoch_numbers, start_time_points):
-            one_epoch = eeg_data[epoch_number].T  # Form (Zeitpunkte, Kanäle)
-
-            first_window = one_epoch[
-                start_time_point : start_time_point + window_length
-            ]
-            second_window = one_epoch[
-                start_time_point + 1 : start_time_point + window_length + 1
-            ]
-
-            window_pairs.append(np.stack([first_window, second_window]))
-
-            last_time_point_of_second_window = start_time_point + window_length
-            target_labels.append(labels[epoch_number, last_time_point_of_second_window])
-
-        return np.array(window_pairs, dtype=np.float32), np.array(target_labels)

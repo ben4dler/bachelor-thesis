@@ -20,8 +20,10 @@ class ProcessedDataStorage:
         self.data_reader = DataReader()
         self.preprocessor = preprocessor
         
-    def preprocess_and_save_subjects_from_range(self, subjects_range, use_filter=True, use_ica=True, use_autoreject=True):
+    def preprocess_and_save_young_subjects_from_range(self, subjects_range, use_filter=True, use_ica=False, use_autoreject=False):
         for sub in subjects_range:
+            if sub > 21:
+                break
             subject = sub + 100
             if subject == 106:
                 continue
@@ -40,6 +42,28 @@ class ProcessedDataStorage:
             fold_ids = self.preprocessor.split_train_test(epochs, category_per_epoch, image_numbers)
 
             self.save_subject(subject, X.astype(np.float32), labels=labels, category_per_epoch=category_per_epoch, image_numbers=image_numbers, fold_ids = fold_ids)
+
+    def preprocess_and_save_old_subjects_from_range(self, subjects_range, use_filter=True, use_ica=False, use_autoreject=False):
+        for sub in subjects_range:
+            subject = sub + 200
+            if subject > 222:
+                break
+            subject = str(subject)
+            raw, _, _ = self.data_reader.read_data(
+                subject=str(subject),
+            )
+        
+            self.preprocessor.run_pipeline(raw, use_filter=use_filter,use_ica=use_ica, use_autoreject=use_autoreject)
+            del raw            
+
+            epochs = self.preprocessor.epochs
+            X = epochs.get_data()
+            labels, category_per_epoch = self.preprocessor.create_labels_for_epochs(epochs)
+            image_numbers = self.preprocessor.image_numbers
+            fold_ids = self.preprocessor.split_train_test(epochs, category_per_epoch, image_numbers)
+
+            self.save_subject(subject, X.astype(np.float32), labels=labels, category_per_epoch=category_per_epoch, image_numbers=image_numbers, fold_ids = fold_ids)
+
 
     def read_subjects_from_range(self, subjects_range, fold=0):
         X_train = []
@@ -102,6 +126,5 @@ class ProcessedDataStorage:
         labels = data["labels"]
         categories = data["category_per_epoch"]
         fold_ids = data["fold_ids"]
-
-
+        
         return X, labels, categories, fold_ids

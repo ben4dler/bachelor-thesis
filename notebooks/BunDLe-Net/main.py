@@ -4,7 +4,10 @@ import tensorflow as tf
 from numpy.lib.stride_tricks import sliding_window_view
 from sklearn.decomposition import PCA
 from functions import (
-    BunDLeNet
+    BunDLeNet,
+    build_training_batch,
+    build_window_features,
+    list_all_window_pairs
 )
 from bundle_trainer import BunDLeTrainer
 from plot import (
@@ -76,7 +79,7 @@ for fold in range(4):
     _, counts = np.unique(targets, return_counts=True)
     total_counts += counts
 
-    epoch_numbers, start_time_points = preprocessor.list_all_window_pairs(
+    epoch_numbers, start_time_points = list_all_window_pairs(
         X_train.shape[0], X_train.shape[2], WINDOW_LENGTH
     )
 
