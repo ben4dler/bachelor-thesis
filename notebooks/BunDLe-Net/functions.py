@@ -6,6 +6,7 @@ from tensorflow.keras.models import Model
 from tensorflow.keras import layers
 from sklearn.neighbors import NearestNeighbors
 from sklearn.model_selection import KFold
+from hyperparams import Hyperparameters
 
 
 #################################################################
@@ -27,14 +28,15 @@ class BunDLeNet(Model):
     def __init__(self, latent_dim):
         super(BunDLeNet, self).__init__()
         self.latent_dim = latent_dim
+        reg = tf.keras.regularizers.l2(1e-2)
         self.tau = tf.keras.Sequential(
             [
-                layers.Dense(16, activation="relu"),
                 layers.Flatten(),
-                layers.Dense(32, activation="relu"),
+                layers.Dense(64, activation="relu", kernel_regularizer=reg),
+                #layers.Dense(32, activation="relu"),
                 layers.Dropout(0.3),
-                layers.Dense(16, activation="relu"),
-                layers.Dense(latent_dim, activation="linear"),
+                layers.Dense(32, activation="relu", kernel_regularizer=reg),
+                layers.Dense(latent_dim, activation="linear", kernel_regularizer=reg),
                 layers.GaussianNoise(0.05),
             ]
         )
@@ -148,6 +150,42 @@ def build_training_batch(
         target_labels.append(labels[epoch_number, last_time_point_of_second_window])
 
     return np.array(window_pairs, dtype=np.float32), np.array(target_labels)
+
+def compute_tau_values_per_epoch(model, eeg_data, labels, epoch_numbers, start_time_points):
+    """Wendet das fertig trainierte tau auf alle Fenster an.
+
+    Rückgabe hat die Form (Anzahl EEG-Epochen, latente Dimension, Anzahl Fensterpositionen),
+    also dieselbe Form, die der SlidingEstimator auch bei den Rohdaten erwartet.
+    Das Modell wird dabei nicht verändert (kein Training).
+    """
+    tau_values = []
+    number_of_windows = len(epoch_numbers)
+
+    for batch_start in range(0, number_of_windows, Hyperparameters.BATCH_SIZE.value):
+        batch_end = batch_start + Hyperparameters.BATCH_SIZE.value
+
+        window_pairs, _ = build_training_batch(
+            eeg_data,
+            labels,
+            epoch_numbers[batch_start:batch_end],
+            start_time_points[batch_start:batch_end],
+            Hyperparameters.WINDOW_LENGTH.value,
+        )
+
+        second_windows = window_pairs[:, 1]
+
+        tau_of_batch = model.tau(second_windows, training=False)
+        tau_values.append(tau_of_batch.numpy())
+
+    tau_values = np.concatenate(tau_values, axis=0)
+
+    number_of_eeg_epochs = len(np.unique(epoch_numbers))
+    number_of_window_positions = number_of_windows // number_of_eeg_epochs
+    tau_values = tau_values.reshape(number_of_eeg_epochs, number_of_window_positions, model.latent_dim)
+
+    tau_values = tau_values.transpose(0, 2, 1)
+    return tau_values
+
 
 # def exclude_neurons(self, exclude_neurons):
 #     """

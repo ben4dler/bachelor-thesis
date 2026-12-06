@@ -4,6 +4,7 @@ from preprocess import Preprocessor
 import numpy as np
 from hyperparams import Hyperparameters
 from functions import list_all_window_pairs, build_window_features, build_training_batch
+from tensorflow.keras.callbacks import EarlyStopping
 
 class BunDLeTrainer:
     """Trainer for the BunDLe Net model.
@@ -37,6 +38,12 @@ class BunDLeTrainer:
 
         all_losses = []           # pro Batch: [Markov, Behavior, Total]
         history_per_epoch = []    # pro Trainingsepoche: [Train-Loss, Train-Genauigkeit, Test-Loss, Test-Genauigkeit]
+        
+        early_stopping = EarlyStopping(
+            monitor="val_loss",
+            patience=3,
+            restore_best_weights=True
+        )
 
         for training_epoch in range(n_epochs):
             shuffled_order = random.permutation(len(epoch_numbers))
