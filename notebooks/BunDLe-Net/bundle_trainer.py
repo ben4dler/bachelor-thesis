@@ -86,6 +86,8 @@ class BunDLeTrainer:
             DCC_loss, behaviour_loss, total_loss = bccdcc_loss(
                 yt1_upper, yt1_lower, bt1_upper, b_train_1, gamma
             )
+            if self.model.losses:
+                total_loss = total_loss + tf.add_n(self.model.losses)
         grads = tape.gradient(total_loss, self.model.trainable_weights)
         self.optimizer.apply_gradients(zip(grads, self.model.trainable_weights))
         return DCC_loss, behaviour_loss, total_loss
