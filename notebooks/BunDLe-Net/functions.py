@@ -87,20 +87,11 @@ def hits_at_rank(rank, Y_test, Y_pred):
     return np.mean(np.linalg.norm(Y_pred - Y_test, axis=1) < distances[:, -1])
 
 
-def list_all_window_pairs(
-    number_of_epochs, number_of_time_points, window_length
-):
-
-    number_of_start_points_per_epoch = number_of_time_points - window_length
-
-    epoch_numbers = []
-    start_time_points = []
-    for epoch_number in range(number_of_epochs):
-        for start_time_point in range(number_of_start_points_per_epoch):
-            epoch_numbers.append(epoch_number)
-            start_time_points.append(start_time_point)
-
-    return np.array(epoch_numbers), np.array(start_time_points)
+def list_all_window_pairs(number_of_epochs, number_of_time_points, window_length):
+    n_starts = number_of_time_points - window_length
+    epoch_numbers = np.repeat(np.arange(number_of_epochs), n_starts)
+    start_time_points = np.tile(np.arange(n_starts), number_of_epochs)
+    return epoch_numbers, start_time_points
 
 def build_window_features( eeg_data, window_length):
     """Rohfenster als Features für einen SlidingEstimator.
@@ -128,29 +119,16 @@ def build_window_features( eeg_data, window_length):
 
     return np.stack(windows, axis=2)
 
-def build_training_batch(
-    eeg_data, labels, epoch_numbers, start_time_points, window_length
-):
+def build_training_batch(eeg_data, labels, epoch_numbers, start_time_points, window_length):
+    offsets = np.arange(window_length+1)
+    time_indices = start_time_points[:,None] + offsets[None, :]
 
-    window_pairs = []
-    target_labels = []
+    windows = eeg_data[epoch_numbers[:,None],:, time_indices]
 
-    for epoch_number, start_time_point in zip(epoch_numbers, start_time_points):
-        one_epoch = eeg_data[epoch_number].T  # Form (Zeitpunkte, Kanäle)
-
-        first_window = one_epoch[
-            start_time_point : start_time_point + window_length
-        ]
-        second_window = one_epoch[
-            start_time_point + 1 : start_time_point + window_length + 1
-        ]
-
-        window_pairs.append(np.stack([first_window, second_window]))
-
-        last_time_point_of_second_window = start_time_point + window_length
-        target_labels.append(labels[epoch_number, last_time_point_of_second_window])
-
-    return np.array(window_pairs, dtype=np.float32), np.array(target_labels)
+    window_pairs =np.stack([windows[:,:-1], windows[:,1:]], axis=1).astype(np.float32, copy=False)
+    target_labels = labels[epoch_numbers, start_time_points + window_length]
+    return window_pairs, target_labels
+    
 
 def compute_tau_values_per_epoch(model, eeg_data, labels, epoch_numbers, start_time_points):
     """Wendet das fertig trainierte tau auf alle Fenster an.

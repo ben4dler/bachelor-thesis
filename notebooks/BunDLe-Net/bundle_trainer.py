@@ -78,8 +78,13 @@ class BunDLeTrainer:
                 f"Genauigkeit Training {train_accuracy:.3f} / Test {test_accuracy:.3f}"
             )
         return history_per_epoch, all_losses
-
-    @tf.function
+    
+    @tf.function(reduce_retracing=True)
+    def _eval_step(self, second_windows):
+        yt1 = self.model.tau(second_windows, training=False)
+        return self.model.predictor(yt1, training=False)
+    
+    @tf.function(reduce_retracing=True)
     def _train_step(self, x_train, b_train_1, gamma):
         with tf.GradientTape() as tape:
             yt1_upper, yt1_lower, bt1_upper = self.model(x_train, training=True)
@@ -105,6 +110,7 @@ class BunDLeTrainer:
             number_of_test_epochs, number_of_test_time_points, self.WINDOW_LENGTH
         )
 
+
         train_loss, train_accuracy = self._evaluate_windows(
             model, X_train, labels_train, epoch_numbers, start_time_points
         )
@@ -116,16 +122,14 @@ class BunDLeTrainer:
         return train_loss, train_accuracy, test_loss, test_accuracy
 
     def _evaluate_windows(self, model, eeg_data, labels, epoch_numbers, start_time_points):
-        """Berechnet Behavior-Loss und Genauigkeit auf den gegebenen Fensterpaaren.
 
-        Das Modell wird dabei nicht verändert (kein Training).
-        """
         sum_of_losses = 0.0
         number_of_correct_predictions = 0
         number_of_windows = len(epoch_numbers)
+        eval_batch_size = 4096
 
-        for batch_start in range(0, number_of_windows, self.BATCH_SIZE):
-            batch_end = batch_start + self.BATCH_SIZE
+        for batch_start in range(0, number_of_windows, eval_batch_size):
+            batch_end = batch_start + eval_batch_size
 
             window_pairs, target_labels = build_training_batch(
                 eeg_data,
@@ -135,23 +139,14 @@ class BunDLeTrainer:
                 self.WINDOW_LENGTH,
             )
             target_labels = target_labels.astype(np.int64)
+            predicted_scores = self._eval_step(tf.convert_to_tensor(window_pairs[:,1], dtype=tf.float32))
 
-            # training=False schaltet die GaussianNoise-Schicht aus
-            _, _, predicted_scores = model(
-                tf.convert_to_tensor(window_pairs, dtype=tf.float32), training=False
-            )
-
-            # Der Loss ist ein Mittelwert über den Batch. Der letzte Batch ist kleiner,
-            # deshalb gewichten wir mit der Batchgröße und teilen am Ende durch alle Fenster.
             batch_loss = float(self.behaviour_loss_function(target_labels, predicted_scores))
             number_of_windows_in_batch = len(target_labels)
             sum_of_losses = sum_of_losses + batch_loss * number_of_windows_in_batch
 
-            # Vorhergesagte Kategorie = Ausgang mit dem höchsten Wert
             predicted_categories = np.argmax(predicted_scores.numpy(), axis=1)
-            for window_number in range(number_of_windows_in_batch):
-                if predicted_categories[window_number] == target_labels[window_number]:
-                    number_of_correct_predictions = number_of_correct_predictions + 1
+            number_of_correct_predictions += int(np.sum(predicted_categories == target_labels))
 
         mean_loss = sum_of_losses / number_of_windows
         accuracy = number_of_correct_predictions / number_of_windows
