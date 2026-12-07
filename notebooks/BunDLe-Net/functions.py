@@ -28,17 +28,16 @@ class BunDLeNet(Model):
     def __init__(self, latent_dim):
         super(BunDLeNet, self).__init__()
         self.latent_dim = latent_dim
-        reg = tf.keras.regularizers.l2(1e-2)
+        reg = tf.keras.regularizers.l2(1e-4)
         self.tau = tf.keras.Sequential(
             [
                 layers.Flatten(),
-                layers.Dense(64, activation="linear", kernel_regularizer=reg),
+                layers.Dense(64, activation="relu", kernel_regularizer=reg),
                 layers.Dropout(0.3),
-                layers.Dense(16, activation="relu"),
-                layers.Dropout(0.3),
-                #layers.Dense(32, activation="relu", kernel_regularizer=reg),
+                layers.Dense(32, activation="relu"),
+                #layers.Dropout(0.3),
                 layers.Dense(latent_dim, activation="linear", kernel_regularizer=reg),
-                layers.GaussianNoise(0.05),
+                layers.GaussianNoise(0.03),
             ]
         )
         self.T_Y = tf.keras.Sequential(

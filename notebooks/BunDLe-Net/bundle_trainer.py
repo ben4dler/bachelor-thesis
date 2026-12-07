@@ -44,6 +44,10 @@ class BunDLeTrainer:
             patience=3,
             restore_best_weights=True
         )
+        best_test_loss = float("inf")
+        best_weights = None
+        epochs_without_improvement = 0
+        patience = 3
 
         for training_epoch in range(n_epochs):
             shuffled_order = random.permutation(len(epoch_numbers))
@@ -70,6 +74,15 @@ class BunDLeTrainer:
             train_loss, train_accuracy, test_loss, test_accuracy = self.evaluate(X_test.shape[0], X_test.shape[2], 
                           random, epoch_numbers, start_time_points, self.model, X_train, labels_train, X_test, labels_test)
             
+            if test_loss < best_test_loss:
+                best_test_loss = test_loss
+                best_weights = self.model.get_weights()
+                epochs_without_improvement = 0
+            else:
+                epochs_without_improvement += 1
+                if epochs_without_improvement >= patience:
+                    break
+
             history_per_epoch.append([train_loss, train_accuracy, test_loss, test_accuracy])
 
             print(

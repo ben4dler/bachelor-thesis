@@ -1,9 +1,9 @@
 from enum import Enum
 
 class Hyperparameters(Enum):
-        BATCH_SIZE = 1024
+        BATCH_SIZE = 1068
         GAMMA = 0.0
-        WINDOW_LENGTH = 15
-        N_EPOCHS = 15
-        SUBJECTS_RANGE = range(1,6)
-        LEARNING_RATE=0.003
+        WINDOW_LENGTH = 5
+        N_EPOCHS = 25
+        SUBJECTS_RANGE = range(1,2)
+        LEARNING_RATE=0.001

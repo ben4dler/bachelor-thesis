@@ -101,12 +101,12 @@ for fold in range(4):
     history_per_fold.append(history_per_epoch_per_fold)
     all_losses.append(all_losses_per_fold)
 
-
+min_epochs = min(len(h) for h in history_per_fold)    
 probs = total_counts / total_counts.sum()
 chance_loss = -np.sum(probs * np.log(probs))
 chance_accuracy = np.max(probs)
 
-mean_history = np.mean(history_per_fold, axis=0)
+mean_history = np.mean([h[:min_epochs] for h in history_per_fold], axis=0)
 min_len = min(len(fold_losses) for fold_losses in all_losses)
 mean_all_losses = np.mean([fold_losses[:min_len] for fold_losses in all_losses], axis=0)
 plot_loss(mean_history, mean_all_losses, chance_loss, number_of_target_categories, chance_accuracy, GAMMA)
@@ -165,6 +165,7 @@ plot_latent_timeseries(Y_pca, B_train, state_names, max_epochs=20, title="PCA de
 ### Recurrence plot analysis of embedding
 # Nur eine Stichprobe: pro Kategorie 10 Epochen, jeder 4. Zeitpunkt
 # -> 4 * 10 * 27 = 1080 Zustände, Distanzmatrix ca. 9 MB statt (Epochen*Zeit)^2.
+'''
 recurrence_train, category_recurrence_train, epsilon_train = plot_recurrence(
     Y_train, B_train, category_per_epoch_all_subs_train, state_names,
     epochs_per_category=10, time_step=4, recurrence_rate=0.1,
@@ -175,3 +176,4 @@ recurrence_test, category_recurrence_test, epsilon_test = plot_recurrence(
     epochs_per_category=10, time_step=4, recurrence_rate=0.1,
     title="Rekurrenzanalyse des latenten Raums (Test)",
 )
+'''
