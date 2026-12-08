@@ -85,3 +85,10 @@ logs/profile/plugins/profile/2026_10_26_19_36_17/DESKTOP-6VIIC2A.xplane.pb
 logs/profile/plugins/profile/2026_10_26_19_36_17/NO_MODULE.hlo_proto.pb
 artifacts/eeg-window-explainer.html
 theory/LaTeX/*.pdf
+notebooks/BunDLe-Net/notebooks/swe_per_subject.ipynb
+theory/LaTeX/BSc_Latex_Template.fdb_latexmk
+theory/LaTeX/BSc_Latex_Template.aux
+theory/LaTeX/BSc_Latex_Template.fls
+theory/LaTeX/BSc_Latex_Template.out
+theory/LaTeX/BSc_Latex_Template.synctex.gz
+theory/LaTeX/BSc_Latex_Template.toc
