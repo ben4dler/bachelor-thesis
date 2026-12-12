@@ -44,21 +44,10 @@ processed_data_storage = ProcessedDataStorage(preprocessor)
 
 
 #processed_data_storage.preprocess_and_save_subjects_from_range(SUBJECTS_RANGE)
-X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, category_per_epoch_all_subs_test = processed_data_storage.read_subjects_from_range(SUBJECTS_RANGE)
-
-# Zufallswert (reines Raten) als Vergleichslinie.
-# Das Ziel eines Fensterpaares ist das Label am Index start + WINDOW_LENGTH,
-# also frühestens am Index WINDOW_LENGTH. Davor liegende Labels kommen als Ziel nie vor.
-target_categories = np.unique(labels_train[:, WINDOW_LENGTH:])
-number_of_target_categories = len(target_categories)
-
-start_time_in_seconds = -0.2                      
-sampling_rate_in_hertz = 100                
-times = start_time_in_seconds + np.arange(X_train.shape[2]) / sampling_rate_in_hertz
-
-plotting_neuronal_behavioural(
-    X_train, labels_train, state_names=state_names, max_epochs=20
-)
+#X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, category_per_epoch_all_subs_test = processed_data_storage.read_subjects_from_range(SUBJECTS_RANGE)
+#plotting_neuronal_behavioural(
+#    X_train, labels_train, state_names=state_names, max_epochs=20
+#)
 plt.close("all")
 
 total_counts = 0
