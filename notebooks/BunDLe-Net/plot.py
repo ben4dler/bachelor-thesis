@@ -1,364 +1,718 @@
-import matplotlib.pyplot as plt
-import numpy as np
-import seaborn as sns
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
-from matplotlib.colors import ListedColormap
-import matplotlib.animation as animation
-from mpl_toolkits.mplot3d.art3d import Line3DCollection
+"""Schnelle interaktive JavaScript-/WebGL-Plotting-Brücke für BunDLe-Net.
+
+Alle Zeichenfunktionen delegieren an die nativen Canvas-2D- und WebGL-Module
+in ``js_plots/`` (zero-dependency, offline-fähig) und übertragen NumPy-Arrays
+kompakt als Base64-kodierte binäre TypedArrays (Float32 / Int32 / Uint8).
+
+Kompatibilität:
+    Alle bisherigen Funktionssignaturen aus ``plot.py`` bleiben erhalten, sodass
+    ``main.py``, Notebooks und Skripte unverändert weiterlaufen:
+    - ``category_colors``
+    - ``plot_loss``
+    - ``plotting_neuronal_behavioural``
+    - ``plot_latent_timeseries``
+    - ``plot_ps_`` / ``plot_phase_space``
+    - ``plot_mean_trajectories``
+    - ``rotating_plot``
+    - ``select_recurrence_points`` / ``plot_recurrence``
+
+In Jupyter-Notebooks werden die Plots direkt inline angezeigt; in normalen
+Python-Skripten (z. B. ``main.py``) werden selbstständige HTML-Dateien unter
+``figures/js_plots/`` (inkl. kombiniertem ``dashboard.html``) erzeugt.
+"""
+
+from __future__ import annotations
+
+import array as py_array
+import base64
+import html as html_lib
+import json
+import math
+import os
+import random as py_random
+import re
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional fallback for pure-Python smoke tests
+    np = None
 
 
-def category_colors(number_of_categories, light=False):
+# Exakte Seaborn-"deep"- und "pastel"-Farbreihenfolge (identisch zu js_plots/core.js)
+_SEABORN_DEEP_HEX = (
+    "#4c72b0", "#dd8452", "#55a868", "#c44e52", "#8172b3",
+    "#937860", "#da8bc3", "#8c8c8c", "#ccb974", "#64b5cd",
+)
+_SEABORN_PASTEL_HEX = (
+    "#a1c9f4", "#ffb482", "#8de5a1", "#ff9f9b", "#d0bbff",
+    "#debb9b", "#fab0e4", "#cfcfcf", "#fffea3", "#b9f2f0",
+)
+
+_JS_PLOTS_DIR = Path(__file__).resolve().parent / "js_plots"
+_JS_MODULE_ORDER = (
+    "core.js",
+    "plot_loss.js",
+    "plot_heatmaps.js",
+    "plot_phase_space.js",
+    "plot_recurrence.js",
+)
+_BUNDLE_EXPORTS = (
+    "SEABORN_DEEP",
+    "SEABORN_PASTEL",
+    "categoryColors",
+    "plotLoss",
+    "plottingNeuronalBehavioural",
+    "plotLatentTimeseries",
+    "plotPs_",
+    "plotPhaseSpace",
+    "plotMeanTrajectories",
+    "rotatingPlot",
+    "selectRecurrencePoints",
+    "computeRecurrence",
+    "plotRecurrence",
+)
+
+_IMPORT_RE = re.compile(r"^\s*import\s+[\s\S]*?from\s+['\"][^'\"]+['\"]\s*;?\s*$", re.MULTILINE)
+_EXPORT_RE = re.compile(r"^\s*export\s+(?=(?:function|const|let|class)\b)", re.MULTILINE)
+
+_CACHED_BUNDLE: str | None = None
+_PLOT_CONFIG: dict[str, Any] = {
+    "output_dir": Path(__file__).resolve().parent / "figures" / "js_plots",
+    "open_browser": os.environ.get("BUNDLE_PLOTS_OPEN", "0") == "1",
+    "inline_jupyter": True,
+}
+_SESSION_PLOTS: list[dict[str, Any]] = []
+_PLOT_COUNTER = 0
+
+
+def configure_plots(
+    output_dir: str | Path | None = None,
+    open_browser: bool | None = None,
+    inline_jupyter: bool | None = None,
+) -> None:
+    """Konfiguriert Ausgabeverzeichnis und Anzeige-Verhalten der JS-Plots."""
+    if output_dir is not None:
+        _PLOT_CONFIG["output_dir"] = Path(output_dir)
+    if open_browser is not None:
+        _PLOT_CONFIG["open_browser"] = bool(open_browser)
+    if inline_jupyter is not None:
+        _PLOT_CONFIG["inline_jupyter"] = bool(inline_jupyter)
+
+
+def reset_session() -> None:
+    """Leert die Liste der gesammelten Dashboard-Plots für die aktuelle Sitzung."""
+    global _PLOT_COUNTER
+    _SESSION_PLOTS.clear()
+    _PLOT_COUNTER = 0
+
+
+def _hex_to_rgb_unit(hex_color: str) -> tuple[float, float, float]:
+    h = hex_color.lstrip("#")
+    return (
+        int(h[0:2], 16) / 255.0,
+        int(h[2:4], 16) / 255.0,
+        int(h[4:6], 16) / 255.0,
+    )
+
+
+def category_colors(number_of_categories: int, light: bool = False) -> list[tuple[float, float, float]]:
     """Feste Farbe pro Kategorie, in allen Plots gleich.
 
-    "pastel" und "deep" haben in seaborn dieselbe Farbreihenfolge, so passen
-    helle Hintergrundbänder und kräftige Linien zueinander.
+    "pastel" und "deep" haben dieselbe Farbreihenfolge, so passen helle
+    Hintergrundbänder und kräftige Linien zueinander.
     """
-    return sns.color_palette("pastel" if light else "deep", number_of_categories)
+    palette = _SEABORN_PASTEL_HEX if light else _SEABORN_DEEP_HEX
+    return [_hex_to_rgb_unit(palette[i % len(palette)]) for i in range(number_of_categories)]
 
 
-def _concatenate_epochs(Y, B, max_epochs):
-    """(Epochen, Zeit, ...) -> (Epochen*Zeit, ...) für die ersten max_epochs Epochen.
+def _in_jupyter() -> bool:
+    try:
+        from IPython import get_ipython
 
-    Gibt zusätzlich die Positionen der Epochengrenzen zurück.
-    2D-Eingaben (Zeit, ...) werden unverändert durchgereicht.
-    """
-    Y = np.asarray(Y)
-    B = np.asarray(B)
-    if B.ndim == 1:
-        return Y, B.astype(int), []
-    Y = Y[:max_epochs]
-    B = B[:max_epochs]
-    number_of_epochs, number_of_time_points = B.shape
-    boundaries = np.arange(1, number_of_epochs) * number_of_time_points - 0.5
-    return (
-        Y.reshape(number_of_epochs * number_of_time_points, *Y.shape[2:]),
-        B.reshape(-1).astype(int),
-        boundaries,
-    )
+        shell = get_ipython()
+        if shell is None:
+            return False
+        return shell.__class__.__name__ in {"ZMQInteractiveShell", "Shell"}
+    except Exception:
+        return False
 
 
-def _category_legend_handles(state_names, light=False):
-    colors = category_colors(len(state_names), light=light)
-    return [Patch(color=color, label=name) for color, name in zip(colors, state_names)]
+def _load_js_bundle(force_reload: bool = False) -> str:
+    """Bündelt die ES-Module aus ``js_plots/`` zu einem selbstständigen IIFE-Skript."""
+    global _CACHED_BUNDLE
+    if _CACHED_BUNDLE is not None and not force_reload:
+        return _CACHED_BUNDLE
 
-def plot_loss(history_per_epoch, 
-              all_losses, 
-              chance_loss, 
-              number_of_target_categories,
-              chance_accuracy,
-              gamma):
-    # 1) Training und Test pro Trainingsepoche
-    history = np.array(history_per_epoch)    # Form (Anzahl Trainingsepochen, 4)
-    epoch_axis = np.arange(1, len(history) + 1)
+    parts = [
+        "(function(global) {",
+        "'use strict';",
+    ]
+    for filename in _JS_MODULE_ORDER:
+        src = (_JS_PLOTS_DIR / filename).read_text(encoding="utf-8")
+        src = _IMPORT_RE.sub("", src)
+        src = _EXPORT_RE.sub("", src)
+        parts.append(f"\n// ---- {filename} ----\n{src}")
 
-    figure, (loss_axis, accuracy_axis) = plt.subplots(1, 2, figsize=(12, 4))
+    exports_obj = ", ".join(f"{name}: {name}" for name in _BUNDLE_EXPORTS)
+    parts.append(f"\nglobal.BunDLePlots = {{ {exports_obj} }};")
+    parts.append("})(typeof window !== 'undefined' ? window : globalThis);")
+    _CACHED_BUNDLE = "\n".join(parts)
+    return _CACHED_BUNDLE
 
-    loss_axis.plot(epoch_axis, history[:, 0], label="Training")
-    loss_axis.plot(epoch_axis, history[:, 2], label="Test")
-    loss_axis.axhline(chance_loss, color="gray", linestyle="--", label=f"Raten: ln({number_of_target_categories})")
-    loss_axis.set_xlabel("Trainingsepoche")
-    loss_axis.set_ylabel(r"$\mathcal{L}_{Behavior}$")
-    loss_axis.legend()
 
-    accuracy_axis.plot(epoch_axis, history[:, 1], label="Training")
-    accuracy_axis.plot(epoch_axis, history[:, 3], label="Test")
-    accuracy_axis.axhline(chance_accuracy, color="gray", linestyle="--", label=f"Raten: 1/{number_of_target_categories}")
-    accuracy_axis.set_xlabel("Trainingsepoche")
-    accuracy_axis.set_ylabel("Genauigkeit")
-    accuracy_axis.legend()
+def _infer_shape_and_flatten(seq: Any) -> tuple[list[int], list[Any]]:
+    shape: list[int] = []
+    cur = seq
+    while isinstance(cur, (list, tuple)):
+        shape.append(len(cur))
+        cur = cur[0] if len(cur) > 0 else None
+    flat: list[Any] = []
 
-    plt.tight_layout()
-    plt.show()
+    def _walk(node: Any) -> None:
+        if isinstance(node, (list, tuple)):
+            for item in node:
+                _walk(item)
+        else:
+            flat.append(node)
 
-    # 2) Verlauf pro Batch (mit Rauschen der GaussianNoise-Schicht)
-    # total = GAMMA * Markov + (1 - GAMMA) * Behavior. Bei GAMMA = 0 ist der Markov-Anteil
-    # immer 0 (auf einer log-Achse nicht darstellbar) und Total ist gleich Behavior.
-    # Deshalb zeichnen wir nur die Kurven, die etwas Eigenes zeigen.
-    loss_history = np.array(all_losses)      # Form (Anzahl Batches, 3)
+    _walk(seq)
+    return shape, flat
 
-    plt.figure()
-    if gamma > 0:
-        plt.semilogy(loss_history[:, 0], label=r"$\mathcal{L}_{Markov}$ (mal GAMMA)")
-    if gamma < 1:
-        plt.semilogy(loss_history[:, 1], label=r"$\mathcal{L}_{Behavior}$ (mal 1 - GAMMA)")
-    if 0 < gamma < 1:
-        plt.semilogy(loss_history[:, 2], label=r"Total loss $\mathcal{L}$")
-    plt.xlabel("Batch")
-    plt.ylabel("Loss (logarithmisch)")
-    plt.legend()
-    plt.show()
 
-def plotting_neuronal_behavioural(X, B, state_names=None, vmin=None, vmax=None, max_epochs=20):
-    """Zeigt EEG-Aktivität und Kategorie-Labels als zwei übereinanderliegende Heatmaps.
-
-    X: (Epochen, Kanäle, Zeitpunkte) oder (Zeitpunkte, Kanäle)
-    B: (Epochen, Zeitpunkte) oder (Zeitpunkte,)
-    Bei 3D-Eingabe werden die ersten `max_epochs` Epochen hintereinander gehängt
-    und die Epochengrenzen als senkrechte Linien eingezeichnet.
-    """
-    X = np.asarray(X)
-    B = np.asarray(B)
-    epoch_boundaries = []
-
-    if X.ndim == 3:
-        X = X[:max_epochs]
-        B = B[:max_epochs]
-        number_of_epochs, number_of_channels, number_of_time_points = X.shape
-        # (Epochen, Kanäle, Zeit) -> (Epochen, Zeit, Kanäle) -> (Epochen*Zeit, Kanäle)
-        X = X.transpose(0, 2, 1).reshape(-1, number_of_channels)
-        B = B.reshape(-1)
-        epoch_boundaries = np.arange(1, number_of_epochs) * number_of_time_points - 0.5
-
-    B = B.astype(int)
-
-    # Farbskala robust aus den Daten bestimmen (skalierte EEG-Daten liegen um 0)
-    if vmin is None or vmax is None:
-        limit = np.percentile(np.abs(X), 99)
-        vmin, vmax = -limit, limit
-
-    fig, axs = plt.subplots(2, 1, figsize=(12, 5), sharex=True,
-                            gridspec_kw={"height_ratios": [4, 1]})
-
-    im0 = axs[0].imshow(X.T, aspect="auto", vmin=vmin, vmax=vmax,
-                        cmap="RdBu_r", interpolation="none")
-    plt.colorbar(im0, ax=axs[0])
-    axs[0].set_ylabel("Kanal")
-
-    # Feste Farbzuordnung über alle Kategorien, auch wenn nicht alle vorkommen
-    if state_names:
-        number_of_categories = len(state_names)
+def _encode_tensor(arr: Any, dtype: str = "float32") -> dict[str, Any]:
+    """Kodiert ein NumPy-Array (oder eine Python-Liste) binär als Base64-TypedArray."""
+    if np is not None:
+        np_dtype = {
+            "float32": np.dtype("<f4"),
+            "int32": np.dtype("<i4"),
+            "uint8": np.dtype("u1"),
+        }[dtype]
+        a = np.ascontiguousarray(arr, dtype=np_dtype)
+        raw = a.tobytes()
+        shape = list(a.shape)
     else:
-        number_of_categories = int(B.max()) + 1
-    cmap = ListedColormap(category_colors(number_of_categories, light=True))
-    im1 = axs[1].imshow(
-        B[np.newaxis, :], cmap=cmap, vmin=-0.5, vmax=number_of_categories - 0.5,
-        aspect="auto", interpolation="none",
-    )
-    # Unsichtbare Farbleiste, damit beide Achsen gleich breit bleiben
-    plt.colorbar(im1, ax=axs[1]).ax.set_visible(False)
-    if state_names:
-        axs[1].legend(handles=_category_legend_handles(state_names, light=True), loc="upper center", bbox_to_anchor=(0.5, -0.6),
-                      ncol=len(state_names), frameon=False)
-    axs[1].set_ylabel("Kategorie")
-    axs[1].set_yticks([])
-    axs[1].set_xlabel("Zeitpunkt (Epochen aneinandergereiht)")
+        shape, flat = _infer_shape_and_flatten(arr)
+        typecode = {"float32": "f", "int32": "i", "uint8": "B"}[dtype]
+        if dtype == "float32":
+            buf = py_array.array(typecode, (float(v) for v in flat))
+        else:
+            buf = py_array.array(typecode, (int(v) for v in flat))
+        if dtype in ("float32", "int32") and py_array.array("H", [1]).tobytes()[0] != 1:
+            buf.byteswap()
+        raw = buf.tobytes()
 
-    for boundary in epoch_boundaries:
-        for ax in axs:
-            ax.axvline(boundary, color="k", linewidth=0.5, alpha=0.5)
-
-    plt.tight_layout()
-    plt.show()
+    return {
+        "__typed__": dtype,
+        "shape": shape,
+        "data": base64.b64encode(raw).decode("ascii"),
+    }
 
 
-def plot_latent_timeseries(Y, B, state_names, max_epochs=20, title=None):
-    """Latente Koordinaten über die Zeit, hinterlegt mit der Kategorie als Farbband.
+def _safe_json(obj: Any) -> str:
+    return json.dumps(obj, separators=(",", ":"), allow_nan=False).replace("</", "<\\/")
 
-    Y: (Epochen, Zeit, latent) oder (Zeit, latent)
-    B: (Epochen, Zeit) oder (Zeit,)
+
+def _slugify(text: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", text.strip().lower()).strip("_")
+    return cleaned[:48] or "plot"
+
+
+class JSPlotFigure:
+    """Leichtgewichtiges Ergebnisobjekt für JS-Plots.
+
+    Unterstützt:
+    - Jupyter Rich-Display (``_repr_html_``)
+    - Speichern als HTML (``save(path)``)
+    - Rückwärtskompatibles Entpacken ``fig, ax = plot_phase_space(...)``
     """
-    Y, B, boundaries = _concatenate_epochs(Y, B, max_epochs)
-    number_of_categories = len(state_names)
-    y_limit = 1.1 * np.max(np.abs(Y))
 
-    fig, ax = plt.subplots(figsize=(14, 4))
-    ax.imshow(
-        B[np.newaxis, :],
-        cmap=ListedColormap(category_colors(number_of_categories, light=True)),
-        vmin=-0.5, vmax=number_of_categories - 0.5,
-        aspect="auto", interpolation="none",
-        extent=(-0.5, len(B) - 0.5, -y_limit, y_limit),
+    def __init__(self, html: str, path: Path | None, title: str, height_hint: int = 680) -> None:
+        self.html = html
+        self.path = path
+        self.title = title
+        self.height_hint = height_hint
+
+    def save(self, filepath: str | Path) -> Path:
+        target = Path(filepath)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(self.html, encoding="utf-8")
+        self.path = target
+        return target
+
+    def _repr_html_(self) -> str:
+        escaped = html_lib.escape(self.html, quote=True)
+        return (
+            f'<iframe srcdoc="{escaped}" '
+            f'style="width:100%;height:{self.height_hint}px;border:0;border-radius:10px;" '
+            f'loading="lazy"></iframe>'
+        )
+
+    def __iter__(self):
+        # Kompatibilität für Aufrufer, die `fig, ax = plot_...()` erwarten.
+        yield self
+        yield self
+
+
+def _build_standalone_html(plot_entries: list[dict[str, Any]], page_title: str) -> str:
+    bundle = _load_js_bundle()
+    payload_json = _safe_json(plot_entries)
+    safe_title = html_lib.escape(page_title)
+    return f"""<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{safe_title}</title>
+<style>
+  body {{
+    margin: 0;
+    padding: 16px;
+    background: #f8fafc;
+    color: #0f172a;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }}
+  .bnp-page {{
+    max-width: 1280px;
+    margin: 0 auto;
+  }}
+</style>
+</head>
+<body>
+<div id="bnp-root" class="bnp-page"></div>
+<script>
+{bundle}
+</script>
+<script>
+(function() {{
+  const entries = {payload_json};
+  const root = document.getElementById('bnp-root');
+  for (let i = 0; i < entries.length; i++) {{
+    const entry = entries[i];
+    const host = document.createElement('div');
+    host.id = 'bnp-plot-' + i;
+    root.appendChild(host);
+    const fn = window.BunDLePlots[entry.fn];
+    if (typeof fn === 'function') {{
+      fn(host, entry.params);
+    }}
+  }}
+}})();
+</script>
+</body>
+</html>
+"""
+
+
+def save_dashboard(output_path: str | Path | None = None, open_browser: bool = False) -> Path:
+    """Speichert alle bisher erzeugten Plots dieser Sitzung in einem kombinierten HTML-Dashboard."""
+    out = Path(output_path) if output_path is not None else (_PLOT_CONFIG["output_dir"] / "dashboard.html")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    html = _build_standalone_html(_SESSION_PLOTS, "BunDLe-Net Interaktives Plot-Dashboard")
+    out.write_text(html, encoding="utf-8")
+    if open_browser:
+        webbrowser.open(out.resolve().as_uri())
+    return out
+
+
+def _render_js_plot(
+    fn_name: str,
+    params: dict[str, Any],
+    *,
+    title: str,
+    height_hint: int = 640,
+    save_path: str | Path | None = None,
+    show: bool = True,
+) -> JSPlotFigure:
+    global _PLOT_COUNTER
+    _PLOT_COUNTER += 1
+    entry = {"fn": fn_name, "params": params}
+    _SESSION_PLOTS.append(entry)
+
+    html = _build_standalone_html([entry], title)
+    written_path: Path | None = None
+
+    if save_path is not None:
+        written_path = Path(save_path)
+        written_path.parent.mkdir(parents=True, exist_ok=True)
+        written_path.write_text(html, encoding="utf-8")
+    elif not (_in_jupyter() and _PLOT_CONFIG["inline_jupyter"]):
+        out_dir = Path(_PLOT_CONFIG["output_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        written_path = out_dir / f"{_PLOT_COUNTER:02d}_{_slugify(title)}.html"
+        written_path.write_text(html, encoding="utf-8")
+        # Kombiniertes Dashboard laufend aktualisieren
+        save_dashboard(out_dir / "dashboard.html", open_browser=False)
+
+    fig = JSPlotFigure(html=html, path=written_path, title=title, height_hint=height_hint)
+
+    if show:
+        if _in_jupyter() and _PLOT_CONFIG["inline_jupyter"]:
+            from IPython.display import HTML, display
+
+            display(HTML(fig._repr_html_()))
+        elif written_path is not None:
+            print(f"[JS-Plot] {title} -> {written_path}")
+            if _PLOT_CONFIG["open_browser"]:
+                webbrowser.open(written_path.resolve().as_uri())
+
+    return fig
+
+
+# ============================================================================
+# Öffentliche Plotting-Funktionen (kompatibel zur bisherigen plot.py API)
+# ============================================================================
+
+
+def plot_loss(
+    history_per_epoch,
+    all_losses,
+    chance_loss,
+    number_of_target_categories,
+    chance_accuracy,
+    gamma,
+    title: str | None = None,
+    save_path: str | Path | None = None,
+    show: bool = True,
+) -> JSPlotFigure:
+    """Interaktiver Canvas-2D-Verlauf von Trainings-/Test-Loss, Genauigkeit und Batch-Loss."""
+    plot_title = title or "Trainingsverlauf (Loss & Genauigkeit)"
+    params = {
+        "historyPerEpoch": _encode_tensor(history_per_epoch, "float32"),
+        "allLosses": _encode_tensor(all_losses, "float32"),
+        "chanceLoss": float(chance_loss),
+        "numberOfTargetCategories": int(number_of_target_categories),
+        "chanceAccuracy": float(chance_accuracy),
+        "gamma": float(gamma),
+        "title": plot_title,
+    }
+    return _render_js_plot("plotLoss", params, title=plot_title, height_hint=680, save_path=save_path, show=show)
+
+
+def plotting_neuronal_behavioural(
+    X,
+    B,
+    state_names=None,
+    vmin=None,
+    vmax=None,
+    max_epochs: int = 20,
+    title: str | None = None,
+    save_path: str | Path | None = None,
+    show: bool = True,
+) -> JSPlotFigure:
+    """Zeigt EEG-Aktivität und Kategorie-Labels als schnelle Canvas-2D-Heatmaps."""
+    if np is not None:
+        X_arr = np.asarray(X)
+        B_arr = np.asarray(B)
+        if X_arr.ndim == 3:
+            X_arr = X_arr[:max_epochs]
+            B_arr = B_arr[:max_epochs]
+    else:
+        X_arr = X[:max_epochs] if (isinstance(X, (list, tuple)) and X and isinstance(X[0], (list, tuple)) and X[0] and isinstance(X[0][0], (list, tuple))) else X
+        B_arr = B[:max_epochs] if (isinstance(B, (list, tuple)) and B and isinstance(B[0], (list, tuple))) else B
+
+    plot_title = title or "EEG-Aktivität & Kategorien"
+    params = {
+        "X": _encode_tensor(X_arr, "float32"),
+        "B": _encode_tensor(B_arr, "int32"),
+        "stateNames": list(state_names) if state_names is not None else None,
+        "vmin": None if vmin is None else float(vmin),
+        "vmax": None if vmax is None else float(vmax),
+        "maxEpochs": int(max_epochs),
+        "title": plot_title,
+    }
+    return _render_js_plot(
+        "plottingNeuronalBehavioural", params, title=plot_title, height_hint=480, save_path=save_path, show=show
     )
-    # Farbige Hintergrundbänder -> Linien in Grautönen, unterschieden über Linienstil
-    line_styles = [("black", "-"), ("dimgray", "--"), ("gray", ":")]
-    for dimension in range(Y.shape[1]):
-        color, style = line_styles[dimension % len(line_styles)]
-        ax.plot(Y[:, dimension], color=color, linestyle=style,
-                linewidth=1.1, label=f"$y_{dimension + 1}$")
-    for boundary in boundaries:
-        ax.axvline(boundary, color="k", linewidth=0.5, alpha=0.4)
-
-    ax.set_xlim(-0.5, len(B) - 0.5)
-    ax.set_ylim(-y_limit, y_limit)
-    ax.set_xlabel("Zeitpunkt (Epochen aneinandergereiht)")
-    ax.set_ylabel("latente Koordinate")
-    if title:
-        ax.set_title(title)
-    line_legend = ax.legend(loc="upper right", fontsize=8)
-    ax.add_artist(line_legend)
-    ax.legend(handles=_category_legend_handles(state_names, light=True),
-              loc="upper center", bbox_to_anchor=(0.5, -0.18),
-              ncol=number_of_categories, frameon=False)
-    plt.tight_layout()
-    plt.show()
-    return fig, ax
 
 
-def plot_ps_(fig, ax, Y, B, state_names, show_points=False, legend=True,
-             colors=None, max_epochs=200, linewidth=0.6, alpha=0.5):
-    """Zeichnet Trajektorien im 3D-latenten Raum, Segmente gefärbt nach Kategorie.
+def plot_latent_timeseries(
+    Y,
+    B,
+    state_names,
+    max_epochs: int = 20,
+    title: str | None = None,
+    save_path: str | Path | None = None,
+    show: bool = True,
+) -> JSPlotFigure:
+    """Latente Koordinaten über die Zeit, hinterlegt mit der Kategorie als Farbband."""
+    if np is not None:
+        Y_arr = np.asarray(Y)
+        B_arr = np.asarray(B)
+        if B_arr.ndim == 2:
+            Y_arr = Y_arr[:max_epochs]
+            B_arr = B_arr[:max_epochs]
+    else:
+        Y_arr, B_arr = Y, B
 
-    Y: (Epochen, Zeit, 3) oder (Zeit, 3); B passend dazu.
-    Bei 3D-Eingabe ist jede Epoche eine eigene Trajektorie, damit keine
-    Sprünge zwischen dem Ende einer Epoche und dem Anfang der nächsten entstehen.
-    """
+    plot_title = title or "Latenter Raum über die Zeit"
+    params = {
+        "Y": _encode_tensor(Y_arr, "float32"),
+        "B": _encode_tensor(B_arr, "int32"),
+        "stateNames": list(state_names),
+        "maxEpochs": int(max_epochs),
+        "title": plot_title,
+    }
+    return _render_js_plot(
+        "plotLatentTimeseries", params, title=plot_title, height_hint=430, save_path=save_path, show=show
+    )
+
+
+def _normalize_colors_for_js(colors) -> list[str] | None:
     if colors is None:
-        colors = category_colors(len(state_names))
-    colors = np.asarray(colors)
-
-    Y = np.asarray(Y)
-    B = np.asarray(B).astype(int)
-    if Y.ndim == 2:
-        Y, B = Y[np.newaxis], B[np.newaxis]
-    Y, B = Y[:max_epochs], B[:max_epochs]
-
-    # Segment i verbindet Y[t] mit Y[t+1] und bekommt die Farbe der Kategorie bei t+1
-    segments = np.stack([Y[:, :-1, :3], Y[:, 1:, :3]], axis=2).reshape(-1, 2, 3)
-    segment_colors = colors[B[:, 1:].reshape(-1)]
-    ax.add_collection3d(Line3DCollection(
-        segments, colors=segment_colors, linewidths=linewidth, alpha=alpha
-    ))
-
-    all_points = Y.reshape(-1, Y.shape[-1])
-    for set_limit, dimension in zip((ax.set_xlim, ax.set_ylim, ax.set_zlim), range(3)):
-        set_limit(all_points[:, dimension].min(), all_points[:, dimension].max())
-    ax.set_xlabel("$y_1$")
-    ax.set_ylabel("$y_2$")
-    ax.set_zlabel("$y_3$")
-
-    if legend:
-        legend_elements = [
-            Line2D([0], [0], color=color, lw=4, label=state)
-            for color, state in zip(colors, state_names)
-        ]
-        ax.legend(handles=legend_elements, loc="upper left")
-
-    if show_points:
-        ax.scatter(*all_points[:, :3].T, c="k", s=1)
-    return fig, ax
+        return None
+    out: list[str] = []
+    for c in colors:
+        if isinstance(c, str):
+            out.append(c)
+        else:
+            r, g, b = c[0], c[1], c[2]
+            scale = 255.0 if (r <= 1.0 and g <= 1.0 and b <= 1.0) else 1.0
+            out.append(f"#{int(round(r * scale)):02x}{int(round(g * scale)):02x}{int(round(b * scale)):02x}")
+    return out
 
 
-def plot_phase_space(Y, B, state_names, show_points=False, legend=True, title=None, **kwargs):
-    fig = plt.figure(figsize=(8, 8))
-    ax = fig.add_subplot(projection="3d")
-    plot_ps_(fig, ax, Y=Y, B=B, state_names=state_names,
-             show_points=show_points, legend=legend, **kwargs)
-    if title:
-        ax.set_title(title)
-    plt.show()
-    return fig, ax
+def plot_ps_(
+    fig,
+    ax,
+    Y,
+    B,
+    state_names,
+    show_points: bool = False,
+    legend: bool = True,
+    colors=None,
+    max_epochs: int = 200,
+    linewidth: float = 0.6,
+    alpha: float = 0.5,
+    title: str | None = None,
+    elev: float = 28.0,
+    azim: float = -58.0,
+    save_path: str | Path | None = None,
+    show: bool = True,
+) -> JSPlotFigure:
+    """Zeichnet 3D-Trajektorien im WebGL-Phasenraum, Segmente gefärbt nach Kategorie."""
+    if np is not None:
+        Y_arr = np.asarray(Y)
+        B_arr = np.asarray(B)
+        if Y_arr.ndim == 3:
+            Y_arr = Y_arr[:max_epochs, :, :3]
+            B_arr = B_arr[:max_epochs]
+        elif Y_arr.ndim == 2:
+            Y_arr = Y_arr[:, :3]
+    else:
+        Y_arr, B_arr = Y, B
 
-
-def plot_mean_trajectories(Y, category_per_epoch, state_names, title=None):
-    """Mittlere latente Trajektorie pro Bildkategorie (Mittel über alle Epochen der Kategorie).
-
-    Y: (Epochen, Zeit, 3), category_per_epoch: (Epochen,)
-    Der Startpunkt jeder Trajektorie ist mit einem Kreis markiert.
-    """
-    colors = category_colors(len(state_names))
-    category_per_epoch = np.asarray(category_per_epoch).astype(int)
-
-    fig = plt.figure(figsize=(8, 8))
-    ax = fig.add_subplot(projection="3d")
-    handles = []
-    for category in np.unique(category_per_epoch):
-        mean_trajectory = Y[category_per_epoch == category].mean(axis=0)
-        ax.plot(*mean_trajectory[:, :3].T, color=colors[category], linewidth=2)
-        ax.scatter(*mean_trajectory[0, :3], color=colors[category], s=40)
-        handles.append(Line2D([0], [0], color=colors[category], lw=4,
-                              label=f"{state_names[category]} (n={np.sum(category_per_epoch == category)})"))
-    ax.set_xlabel("$y_1$")
-    ax.set_ylabel("$y_2$")
-    ax.set_zlabel("$y_3$")
-    ax.legend(handles=handles, loc="upper left")
-    if title:
-        ax.set_title(title)
-    plt.show()
-    return fig, ax
-
-
-def rotating_plot(Y, B, state_names, show_points=False, legend=True,
-                  filename="rotation.gif", **kwargs):
-    fig = plt.figure(figsize=(8, 8))
-    ax = fig.add_subplot(projection="3d")
-
-    def rotate(angle):
-        ax.view_init(azim=angle)
-
-    plot_ps_(fig, ax, Y=Y, B=B, state_names=state_names,
-             show_points=show_points, legend=legend, **kwargs)
-    rot_animation = animation.FuncAnimation(
-        fig, rotate, frames=np.arange(0, 362, 5), interval=150
+    plot_title = title or "3D-Phasenraum (Latente Trajektorien)"
+    params = {
+        "Y": _encode_tensor(Y_arr, "float32"),
+        "B": _encode_tensor(B_arr, "int32"),
+        "stateNames": list(state_names),
+        "showPoints": bool(show_points),
+        "legend": bool(legend),
+        "colors": _normalize_colors_for_js(colors),
+        "maxEpochs": int(max_epochs),
+        "linewidth": float(linewidth),
+        "alpha": float(alpha),
+        "elev": float(elev),
+        "azim": float(azim),
+        "title": plot_title,
+    }
+    return _render_js_plot(
+        "plotPhaseSpace", params, title=plot_title, height_hint=690, save_path=save_path, show=show
     )
-    rot_animation.save(filename, dpi=150, writer="pillow")
-    plt.show()
-    return ax
 
 
-def select_recurrence_points(Y, B, category_per_epoch, epochs_per_category=10,
-                             time_step=4, seed=0):
-    """Wählt eine kleine, nach Kategorie sortierte Stichprobe latenter Zustände aus.
+def plot_phase_space(
+    Y,
+    B,
+    state_names,
+    show_points: bool = False,
+    legend: bool = True,
+    title: str | None = None,
+    **kwargs,
+) -> JSPlotFigure:
+    """Interaktiver 3D-WebGL-Phasenraum-Plot (60 FPS Orbit, Zoom, Kategorie-Filter)."""
+    return plot_ps_(
+        None,
+        None,
+        Y=Y,
+        B=B,
+        state_names=state_names,
+        show_points=show_points,
+        legend=legend,
+        title=title,
+        **kwargs,
+    )
 
-    Die volle Rekurrenzmatrix hätte (Epochen*Zeit)^2 Einträge, bei allen Probanden
-    viele Terabyte. Deshalb: pro Kategorie nur `epochs_per_category` zufällige Epochen
-    und innerhalb jeder Epoche nur jeden `time_step`-ten Zeitpunkt.
 
-    Rückgabe:
-        points: (N, latent_dim)
-        point_labels: (N,) Label des Zeitpunkts (0 = vor Bildbeginn)
-        point_categories: (N,) Bildkategorie der Epoche, aus der der Punkt stammt
-        point_epochs: (N,) laufende Nummer der ausgewählten Epoche, aus der der Punkt stammt
-        epoch_boundaries: Positionen zwischen den ausgewählten Epochen
-    """
-    random_generator = np.random.default_rng(seed)
-    category_per_epoch = np.asarray(category_per_epoch).astype(int)
+def plot_mean_trajectories(
+    Y,
+    category_per_epoch,
+    state_names,
+    title: str | None = None,
+    save_path: str | Path | None = None,
+    show: bool = True,
+    **kwargs,
+) -> JSPlotFigure:
+    """Mittlere latente 3D-Trajektorie pro Bildkategorie mit Startpunkt-Markierung."""
+    if np is not None:
+        Y_arr = np.asarray(Y)
+        if Y_arr.ndim == 3:
+            Y_arr = Y_arr[:, :, :3]
+        cat_arr = np.asarray(category_per_epoch)
+    else:
+        Y_arr, cat_arr = Y, category_per_epoch
 
+    plot_title = title or "Mittlere Trajektorie pro Kategorie"
+    params = {
+        "Y": _encode_tensor(Y_arr, "float32"),
+        "categoryPerEpoch": _encode_tensor(cat_arr, "int32"),
+        "stateNames": list(state_names),
+        "title": plot_title,
+        "linewidth": float(kwargs.get("linewidth", 2.6)),
+        "alpha": float(kwargs.get("alpha", 0.95)),
+        "elev": float(kwargs.get("elev", 28.0)),
+        "azim": float(kwargs.get("azim", -58.0)),
+    }
+    return _render_js_plot(
+        "plotMeanTrajectories", params, title=plot_title, height_hint=690, save_path=save_path, show=show
+    )
+
+
+def rotating_plot(
+    Y,
+    B,
+    state_names,
+    show_points: bool = False,
+    legend: bool = True,
+    filename: str = "rotation.html",
+    title: str | None = None,
+    show: bool = True,
+    **kwargs,
+) -> JSPlotFigure:
+    """Echtzeit-rotierender 3D-WebGL-Plot (ersetzt langsames Pillow-GIF-Rendering)."""
+    if np is not None:
+        Y_arr = np.asarray(Y)
+        B_arr = np.asarray(B)
+        max_epochs = int(kwargs.get("max_epochs", 200))
+        if Y_arr.ndim == 3:
+            Y_arr = Y_arr[:max_epochs, :, :3]
+            B_arr = B_arr[:max_epochs]
+    else:
+        Y_arr, B_arr = Y, B
+        max_epochs = int(kwargs.get("max_epochs", 200))
+
+    target_path = Path(filename)
+    if target_path.suffix.lower() != ".html":
+        target_path = target_path.with_suffix(".html")
+
+    plot_title = title or "3D-Phasenraum (Rotation)"
+    params = {
+        "Y": _encode_tensor(Y_arr, "float32"),
+        "B": _encode_tensor(B_arr, "int32"),
+        "stateNames": list(state_names),
+        "showPoints": bool(show_points),
+        "legend": bool(legend),
+        "colors": _normalize_colors_for_js(kwargs.get("colors")),
+        "maxEpochs": max_epochs,
+        "linewidth": float(kwargs.get("linewidth", 0.6)),
+        "alpha": float(kwargs.get("alpha", 0.5)),
+        "filename": str(filename),
+        "title": plot_title,
+    }
+    return _render_js_plot(
+        "rotatingPlot", params, title=plot_title, height_hint=690, save_path=target_path, show=show
+    )
+
+
+def select_recurrence_points(
+    Y,
+    B,
+    category_per_epoch,
+    epochs_per_category: int = 10,
+    time_step: int = 4,
+    seed: int = 0,
+):
+    """Wählt eine kleine, nach Kategorie sortierte Stichprobe latenter Zustände aus."""
+    if np is not None:
+        random_generator = np.random.default_rng(seed)
+        cat_arr = np.asarray(category_per_epoch).astype(int)
+
+        selected_epochs: list[int] = []
+        for category in np.unique(cat_arr):
+            epochs_of_category = np.flatnonzero(cat_arr == category)
+            number_to_take = min(epochs_per_category, len(epochs_of_category))
+            chosen = random_generator.choice(epochs_of_category, size=number_to_take, replace=False)
+            selected_epochs.extend(np.sort(chosen).tolist())
+        selected_arr = np.array(selected_epochs, dtype=int)
+
+        Y_selected = np.asarray(Y, dtype=np.float32)[selected_arr, ::time_step]
+        B_selected = np.asarray(B)[selected_arr, ::time_step].astype(np.int32)
+        number_of_epochs, points_per_epoch = B_selected.shape
+
+        points = Y_selected.reshape(number_of_epochs * points_per_epoch, -1)
+        point_labels = B_selected.reshape(-1)
+        point_categories = np.repeat(cat_arr[selected_arr], points_per_epoch).astype(np.int32)
+        point_epochs = np.repeat(np.arange(number_of_epochs, dtype=np.int32), points_per_epoch)
+        epoch_boundaries = (np.arange(1, number_of_epochs, dtype=np.float32) * points_per_epoch) - 0.5
+        return points, point_labels, point_categories, point_epochs, epoch_boundaries
+
+    # Pure-Python fallback
+    rng = py_random.Random(seed)
+    by_cat: dict[int, list[int]] = {}
+    for idx, c in enumerate(category_per_epoch):
+        by_cat.setdefault(int(c), []).append(idx)
     selected_epochs = []
-    for category in np.unique(category_per_epoch):
-        epochs_of_category = np.flatnonzero(category_per_epoch == category)
-        number_to_take = min(epochs_per_category, len(epochs_of_category))
-        chosen = random_generator.choice(epochs_of_category, size=number_to_take, replace=False)
-        selected_epochs.extend(np.sort(chosen))
-    selected_epochs = np.array(selected_epochs)
+    for cat in sorted(by_cat):
+        pool = by_cat[cat]
+        chosen = sorted(rng.sample(pool, min(epochs_per_category, len(pool))))
+        selected_epochs.extend(chosen)
 
-    Y_selected = np.asarray(Y)[selected_epochs, ::time_step]
-    B_selected = np.asarray(B)[selected_epochs, ::time_step].astype(int)
-    number_of_epochs, points_per_epoch = B_selected.shape
+    points_list = []
+    point_labels_list = []
+    point_categories_list = []
+    point_epochs_list = []
+    points_per_epoch = 0
+    for ep_i, ep in enumerate(selected_epochs):
+        ys = Y[ep][::time_step]
+        bs = B[ep][::time_step]
+        points_per_epoch = len(bs)
+        cat = int(category_per_epoch[ep])
+        for pt, lbl in zip(ys, bs):
+            points_list.append([float(v) for v in pt])
+            point_labels_list.append(int(lbl))
+            point_categories_list.append(cat)
+            point_epochs_list.append(ep_i)
+    epoch_boundaries = [e * points_per_epoch - 0.5 for e in range(1, len(selected_epochs))]
+    return points_list, point_labels_list, point_categories_list, point_epochs_list, epoch_boundaries
 
-    points = Y_selected.reshape(number_of_epochs * points_per_epoch, -1)
-    point_labels = B_selected.reshape(-1)
-    point_categories = np.repeat(category_per_epoch[selected_epochs], points_per_epoch)
-    point_epochs = np.repeat(np.arange(number_of_epochs), points_per_epoch)
-    epoch_boundaries = np.arange(1, number_of_epochs) * points_per_epoch - 0.5
-    return points, point_labels, point_categories, point_epochs, epoch_boundaries
 
+def plot_recurrence(
+    Y,
+    B,
+    category_per_epoch,
+    state_names,
+    epochs_per_category: int = 10,
+    time_step: int = 4,
+    recurrence_rate: float = 0.1,
+    max_points: int = 5000,
+    seed: int = 0,
+    title: str | None = None,
+    save_path: str | Path | None = None,
+    show: bool = True,
+):
+    """Rekurrenzplot des latenten Raums (schnelle Berechnung + interaktive JS-Visualisierung).
 
-def plot_recurrence(Y, B, category_per_epoch, state_names, epochs_per_category=10,
-                    time_step=4, recurrence_rate=0.1, max_points=5000, seed=0, title=None):
-    """Rekurrenzplot des latenten Raums auf einer Stichprobe, sortiert nach Kategorie.
-
-    R[i, j] = 1, wenn die Zustände i und j näher als epsilon beieinander liegen.
-    epsilon wird so gewählt, dass `recurrence_rate` (z.B. 10 %) aller Paare rekurrent sind;
-    ein fester Wert wie 0.8 hängt sonst von der (beliebigen) Skala des latenten Raums ab.
-
-    Links: Rekurrenzmatrix mit Bildkategorie und Zeitpunkt-Label als Farbleisten.
-    Rechts: mittlere Rekurrenzrate zwischen den Kategorien. Ist die Diagonale deutlich
-    höher als der Rest, liegen Zustände derselben Kategorie näher beieinander.
-    Gezählt werden nur Paare aus *verschiedenen* Epochen (Paare aus derselben Epoche
-    sind wegen der zeitlichen Glätte fast immer rekurrent und kämen nur auf der
-    Diagonale vor) und nur Zustände nach Bildbeginn (Label != 0), da vorher keine
-    Kategorie-Information im EEG stecken kann.
+    Gibt wie bisher ``(recurrence, category_matrix, epsilon)`` zurück.
     """
-    from scipy.spatial.distance import cdist
-    from mpl_toolkits.axes_grid1 import make_axes_locatable
-
     points, point_labels, point_categories, point_epochs, epoch_boundaries = select_recurrence_points(
         Y, B, category_per_epoch, epochs_per_category, time_step, seed
     )
     number_of_points = len(points)
-    memory_in_megabytes = number_of_points ** 2 * 8 / 1e6
-    print(f"Rekurrenzplot: {number_of_points} Punkte, Distanzmatrix ca. {memory_in_megabytes:.0f} MB")
+    memory_in_megabytes = number_of_points ** 2 * 4 / 1e6
+    print(f"Rekurrenzplot: {number_of_points} Punkte, Distanzmatrix ca. {memory_in_megabytes:.1f} MB (float32)")
     if number_of_points > max_points:
         raise ValueError(
             f"{number_of_points} Punkte > max_points={max_points} "
@@ -366,70 +720,97 @@ def plot_recurrence(Y, B, category_per_epoch, state_names, epochs_per_category=1
             f"oder time_step vergrößern."
         )
 
-    distances = cdist(points, points)
-    upper_triangle = distances[np.triu_indices(number_of_points, k=1)]
-    epsilon = np.quantile(upper_triangle, recurrence_rate)
-    recurrence = distances < epsilon
+    if np is not None:
+        # Schnelle BLAS-basierte quadrierte euklidische Distanzmatrix ohne SciPy-Abhängigkeit
+        pts = np.asarray(points, dtype=np.float32)
+        sq_norms = np.einsum("ij,ij->i", pts, pts)
+        sq_dists = np.maximum(0.0, sq_norms[:, None] + sq_norms[None, :] - 2.0 * (pts @ pts.T))
+        tri_i, tri_j = np.triu_indices(number_of_points, k=1)
+        upper_sq = sq_dists[tri_i, tri_j]
 
-    # Mittlere Rekurrenz zwischen den Kategorien:
-    # nur Paare aus verschiedenen Epochen und nur Zustände nach Bildbeginn
-    categories = np.unique(point_categories)
-    after_onset = point_labels != 0
-    different_epoch = point_epochs[:, np.newaxis] != point_epochs[np.newaxis, :]
-    category_matrix = np.zeros((len(categories), len(categories)))
-    for row, category_a in enumerate(categories):
-        for column, category_b in enumerate(categories):
-            rows = after_onset & (point_categories == category_a)
-            columns = after_onset & (point_categories == category_b)
-            block = np.ix_(rows, columns)
-            category_matrix[row, column] = recurrence[block][different_epoch[block]].mean()
+        # O(M) Quantil per np.partition statt komplettem Sortieren
+        m = len(upper_sq)
+        pos = max(0.0, min(1.0, float(recurrence_rate))) * (m - 1)
+        lo = int(math.floor(pos))
+        hi = int(math.ceil(pos))
+        kth = [lo] if lo == hi else [lo, hi]
+        part = np.partition(upper_sq, kth)
+        eps_sq = float(part[lo] if lo == hi else (part[lo] + (part[hi] - part[lo]) * (pos - lo)))
+        epsilon = float(math.sqrt(max(0.0, eps_sq)))
+        recurrence = sq_dists < eps_sq
 
-    number_of_categories = len(state_names)
-    category_cmap = ListedColormap(category_colors(number_of_categories, light=True))
-    strip_options = dict(cmap=category_cmap, vmin=-0.5, vmax=number_of_categories - 0.5,
-                         aspect="auto", interpolation="none")
+        categories = np.unique(point_categories)
+        after_onset = point_labels != 0
+        category_matrix = np.zeros((len(categories), len(categories)), dtype=np.float64)
+        for row, category_a in enumerate(categories):
+            rows = np.flatnonzero(after_onset & (point_categories == category_a))
+            ep_r = point_epochs[rows]
+            for col in range(row, len(categories)):
+                category_b = categories[col]
+                cols = np.flatnonzero(after_onset & (point_categories == category_b))
+                ep_c = point_epochs[cols]
+                diff_mask = ep_r[:, None] != ep_c[None, :]
+                denom = int(np.count_nonzero(diff_mask))
+                val = float(recurrence[np.ix_(rows, cols)][diff_mask].mean()) if denom > 0 else 0.0
+                category_matrix[row, col] = val
+                category_matrix[col, row] = val
 
-    fig, (matrix_axis, summary_axis) = plt.subplots(
-        1, 2, figsize=(15, 7.5), gridspec_kw={"width_ratios": [2, 1]}
-    )
-    matrix_axis.imshow(recurrence, cmap="Greys", interpolation="none")
-    for boundary in epoch_boundaries:
-        matrix_axis.axhline(boundary, color="tab:blue", linewidth=0.2, alpha=0.3)
-        matrix_axis.axvline(boundary, color="tab:blue", linewidth=0.2, alpha=0.3)
-    matrix_axis.set_xticks([])
-    matrix_axis.set_yticks([])
-    matrix_axis.set_xlabel(f"Zustand $j$ (sortiert nach Kategorie, jeder {time_step}. Zeitpunkt)")
-    matrix_axis.set_ylabel("Zustand $i$")
+        rec_u8 = recurrence.astype(np.uint8)
+        cats_i32 = categories.astype(np.int32)
+    else:
+        # Pure-Python fallback
+        upper_sq_list = []
+        sq_mat = [[0.0] * number_of_points for _ in range(number_of_points)]
+        for i in range(number_of_points):
+            pi = points[i]
+            for j in range(i + 1, number_of_points):
+                pj = points[j]
+                d2 = sum((a - b) ** 2 for a, b in zip(pi, pj))
+                sq_mat[i][j] = d2
+                sq_mat[j][i] = d2
+                upper_sq_list.append(d2)
+        upper_sq_list.sort()
+        pos = max(0.0, min(1.0, float(recurrence_rate))) * (len(upper_sq_list) - 1)
+        lo, hi = int(math.floor(pos)), int(math.ceil(pos))
+        eps_sq = upper_sq_list[lo] + (upper_sq_list[hi] - upper_sq_list[lo]) * (pos - lo)
+        epsilon = math.sqrt(max(0.0, eps_sq))
+        recurrence = [[sq_mat[i][j] < eps_sq for j in range(number_of_points)] for i in range(number_of_points)]
+        rec_u8 = [[1 if v else 0 for v in row] for row in recurrence]
+        cats_i32 = sorted(set(point_categories))
+        c_idx = {c: idx for idx, c in enumerate(cats_i32)}
+        C = len(cats_i32)
+        hits = [[0] * C for _ in range(C)]
+        tots = [[0] * C for _ in range(C)]
+        for i in range(number_of_points):
+            if point_labels[i] == 0:
+                continue
+            ci = c_idx[point_categories[i]]
+            for j in range(number_of_points):
+                if point_labels[j] == 0 or point_epochs[i] == point_epochs[j]:
+                    continue
+                cj = c_idx[point_categories[j]]
+                tots[ci][cj] += 1
+                if recurrence[i][j]:
+                    hits[ci][cj] += 1
+        category_matrix = [[(hits[r][c] / tots[r][c]) if tots[r][c] else 0.0 for c in range(C)] for r in range(C)]
 
-    # Farbleisten: oben Kategorie der Epoche, links Label des Zeitpunkts
-    divider = make_axes_locatable(matrix_axis)
-    top_strip = divider.append_axes("top", size="4%", pad=0.05)
-    top_strip.imshow(point_categories[np.newaxis, :], **strip_options)
-    top_strip.set_axis_off()
-    top_strip.set_title(
-        f"Rekurrenzmatrix, $\\varepsilon$ = {epsilon:.3f} (Rekurrenzrate {recurrence_rate:.0%})"
-    )
-    left_strip = divider.append_axes("left", size="4%", pad=0.05)
-    left_strip.imshow(point_labels[:, np.newaxis], **strip_options)
-    left_strip.set_axis_off()
-    matrix_axis.legend(
-        handles=_category_legend_handles(state_names, light=True),
-        loc="upper center", bbox_to_anchor=(0.5, -0.06), ncol=3, frameon=False, fontsize=8,
-    )
-
-    image = summary_axis.imshow(category_matrix, cmap="viridis")
-    names = [state_names[category] for category in categories]
-    summary_axis.set_xticks(range(len(categories)), names, rotation=45, ha="right")
-    summary_axis.set_yticks(range(len(categories)), names)
-    for row in range(len(categories)):
-        for column in range(len(categories)):
-            summary_axis.text(column, row, f"{category_matrix[row, column]:.2f}",
-                              ha="center", va="center", color="w", fontsize=9)
-    summary_axis.set_title("Mittlere Rekurrenzrate zwischen Kategorien\n(verschiedene Epochen, nach Bildbeginn)")
-    plt.colorbar(image, ax=summary_axis, fraction=0.046)
-
-    if title:
-        fig.suptitle(title)
-    plt.tight_layout()
-    plt.show()
+    plot_title = title or "Rekurrenzanalyse des latenten Raums"
+    params = {
+        "stateNames": list(state_names),
+        "timeStep": int(time_step),
+        "recurrenceRate": float(recurrence_rate),
+        "title": plot_title,
+        "precomputed": {
+            "points": _encode_tensor(points, "float32"),
+            "pointLabels": _encode_tensor(point_labels, "int32"),
+            "pointCategories": _encode_tensor(point_categories, "int32"),
+            "pointEpochs": _encode_tensor(point_epochs, "int32"),
+            "epochBoundaries": _encode_tensor(epoch_boundaries, "float32"),
+            "recurrence": _encode_tensor(rec_u8, "uint8"),
+            "categoryMatrix": _encode_tensor(category_matrix, "float32"),
+            "categories": _encode_tensor(cats_i32, "int32"),
+            "epsilon": float(epsilon),
+        },
+    }
+    _render_js_plot("plotRecurrence", params, title=plot_title, height_hint=680, save_path=save_path, show=show)
     return recurrence, category_matrix, epsilon
