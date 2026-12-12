@@ -81,6 +81,7 @@ class BunDLeTrainer:
             else:
                 epochs_without_improvement += 1
                 if epochs_without_improvement >= patience:
+                    self.model.set_weights(best_weights)
                     break
 
             history_per_epoch.append([train_loss, train_accuracy, test_loss, test_accuracy])

@@ -1,0 +1,3872 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trainingsverlauf (Loss &amp; Genauigkeit)</title>
+<style>
+  body {
+    margin: 0;
+    padding: 16px;
+    background: #f8fafc;
+    color: #0f172a;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  .bnp-page {
+    max-width: 1280px;
+    margin: 0 auto;
+  }
+</style>
+</head>
+<body>
+<div id="bnp-root" class="bnp-page"></div>
+<script>
+(function(global) {
+'use strict';
+
+// ---- core.js ----
+/**
+ * Core utilities for fast zero-dependency Canvas 2D / WebGL scientific plotting.
+ *
+ * Performance principles:
+ * - Zero external dependencies, flat TypedArrays (Float32Array / Int32Array / Uint32Array)
+ * - Precomputed 256-entry packed Uint32 RGBA look-up tables for O(1) pixel writes
+ * - O(N) Quickselect for percentiles/quantiles instead of O(N log N) sorting
+ * - Pixel-exact M4 min-max decimation for arbitrarily long time series
+ * - Binary Base64 <-> TypedArray transport for compact Python -> JS handoff
+ */
+
+// Seaborn "deep" and "pastel" color order (10 base colors, cycling for >10 categories)
+const SEABORN_DEEP = [
+  '#4c72b0', '#dd8452', '#55a868', '#c44e52', '#8172b3',
+  '#937860', '#da8bc3', '#8c8c8c', '#ccb974', '#64b5cd',
+];
+const SEABORN_PASTEL = [
+  '#a1c9f4', '#ffb482', '#8de5a1', '#ff9f9b', '#d0bbff',
+  '#debb9b', '#fab0e4', '#cfcfcf', '#fffea3', '#b9f2f0',
+];
+
+// Detect host endianness once for direct Uint32Array writes into Canvas ImageData
+const _endianBuf = new ArrayBuffer(4);
+new DataView(_endianBuf).setUint32(0, 0x0a0b0c0d, true);
+const IS_LITTLE_ENDIAN = new Uint8Array(_endianBuf)[0] === 0x0d;
+
+/**
+ * Pack 8-bit RGBA components into a single 32-bit integer matching ImageData byte order.
+ */
+function packRGBA(r, g, b, a = 255) {
+  if (IS_LITTLE_ENDIAN) {
+    return ((a & 255) << 24) | ((b & 255) << 16) | ((g & 255) << 8) | (r & 255);
+  }
+  return ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255);
+}
+
+/**
+ * Parse a #rrggbb hex string or [r,g,b] (0..1 or 0..255) into [r, g, b] in 0..255.
+ */
+function parseColorRGB(color) {
+  if (typeof color === 'string') {
+    const hex = color.startsWith('#') ? color.slice(1) : color;
+    const n = parseInt(hex, 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  if (Array.isArray(color) || ArrayBuffer.isView(color)) {
+    const scale = (color[0] <= 1 && color[1] <= 1 && color[2] <= 1) ? 255 : 1;
+    return [
+      Math.round(color[0] * scale),
+      Math.round(color[1] * scale),
+      Math.round(color[2] * scale),
+    ];
+  }
+  return [76, 114, 176];
+}
+function rgbToHex(r, g, b) {
+  const h = (v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+  return `#${h(r)}${h(g)}${h(b)}`;
+}
+
+/**
+ * Fixed color per category, matching Seaborn "pastel" (light=true) and "deep" (light=false).
+ * Returns an array of CSS hex strings.
+ */
+function categoryColors(numberOfCategories, light = false) {
+  const palette = light ? SEABORN_PASTEL : SEABORN_DEEP;
+  const out = new Array(numberOfCategories);
+  for (let i = 0; i < numberOfCategories; i++) {
+    out[i] = palette[i % palette.length];
+  }
+  return out;
+}
+
+/**
+ * Build a Uint32Array RGBA LUT for discrete category indices.
+ */
+function buildCategoryLUT(colorsOrCount, light = false) {
+  const list = typeof colorsOrCount === 'number'
+    ? categoryColors(colorsOrCount, light)
+    : colorsOrCount;
+  const lut = new Uint32Array(list.length);
+  for (let i = 0; i < list.length; i++) {
+    const [r, g, b] = parseColorRGB(list[i]);
+    lut[i] = packRGBA(r, g, b, 255);
+  }
+  return lut;
+}
+
+/**
+ * Build a 256-entry packed Uint32 RGBA LUT by piecewise-linear interpolation over RGB stops.
+ */
+function buildGradientLUT(stops) {
+  const lut = new Uint32Array(256);
+  const last = stops.length - 1;
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let s = 0;
+    while (s < last - 1 && t > stops[s + 1][0]) s++;
+    const [t0, r0, g0, b0] = stops[s];
+    const [t1, r1, g1, b1] = stops[s + 1];
+    const f = t1 > t0 ? (t - t0) / (t1 - t0) : 0;
+    lut[i] = packRGBA(
+      Math.round(r0 + (r1 - r0) * f),
+      Math.round(g0 + (g1 - g0) * f),
+      Math.round(b0 + (b1 - b0) * f),
+      255
+    );
+  }
+  return lut;
+}
+
+let _rdbuLut = null;
+let _viridisLut = null;
+
+/**
+ * Diverging blue -> white -> red LUT (matching RdBu_r semantics for centered EEG data).
+ */
+function getRdBuReversedLUT() {
+  if (!_rdbuLut) {
+    _rdbuLut = buildGradientLUT([
+      [0.0, 5, 48, 97],
+      [0.2, 42, 113, 178],
+      [0.38, 146, 197, 222],
+      [0.5, 247, 247, 247],
+      [0.62, 244, 165, 130],
+      [0.8, 202, 45, 52],
+      [1.0, 103, 0, 31],
+    ]);
+  }
+  return _rdbuLut;
+}
+
+/**
+ * Perceptually uniform dark-purple -> teal -> yellow LUT (Viridis-style).
+ */
+function getViridisLUT() {
+  if (!_viridisLut) {
+    _viridisLut = buildGradientLUT([
+      [0.0, 68, 1, 84],
+      [0.25, 59, 82, 139],
+      [0.5, 33, 145, 140],
+      [0.75, 94, 201, 98],
+      [1.0, 253, 231, 37],
+    ]);
+  }
+  return _viridisLut;
+}
+
+/**
+ * Decode a packed uint32 LUT entry back into [r, g, b] for contrast calculations / CSS.
+ */
+function unpackRGB(packed) {
+  if (IS_LITTLE_ENDIAN) {
+    return [packed & 255, (packed >> 8) & 255, (packed >> 16) & 255];
+  }
+  return [(packed >>> 24) & 255, (packed >>> 16) & 255, (packed >>> 8) & 255];
+}
+
+// ============================================================================
+// Binary & TypedArray Data Normalization
+// ============================================================================
+
+function decodeBase64ToBytes(b64) {
+  if (typeof Buffer !== 'undefined' && typeof atob === 'undefined') {
+    const buf = Buffer.from(b64, 'base64');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  const bin = atob(b64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/**
+ * Convert an incoming array payload (TypedArray, nested JS Array, or Python binary descriptor
+ * `{ __typed__: 'float32'|'int32'|'uint8', data: '<base64>', shape: [...] }`) into
+ * `{ data: TypedArray, shape: number[] }`.
+ */
+function normalizeTensor(input, expectedDtype = 'float32') {
+  if (input && typeof input === 'object' && input.__typed__ && typeof input.data === 'string') {
+    const bytes = decodeBase64ToBytes(input.data);
+    // Ensure aligned ArrayBuffer for multi-byte views
+    const aligned = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer
+      : bytes.slice().buffer;
+    let typed;
+    if (input.__typed__ === 'float32') typed = new Float32Array(aligned);
+    else if (input.__typed__ === 'float64') typed = new Float64Array(aligned);
+    else if (input.__typed__ === 'int32') typed = new Int32Array(aligned);
+    else if (input.__typed__ === 'uint8') typed = new Uint8Array(aligned);
+    else typed = new Float32Array(aligned);
+    return { data: typed, shape: input.shape ? input.shape.slice() : [typed.length] };
+  }
+
+  if (input && typeof input === 'object' && ArrayBuffer.isView(input.data) && Array.isArray(input.shape)) {
+    return { data: input.data, shape: input.shape.slice() };
+  }
+
+  if (ArrayBuffer.isView(input)) {
+    return { data: input, shape: [input.length] };
+  }
+
+  // Nested JS array -> infer shape and flatten once into a TypedArray
+  const shape = [];
+  let cursor = input;
+  while (Array.isArray(cursor)) {
+    shape.push(cursor.length);
+    cursor = cursor[0];
+  }
+  let total = 1;
+  for (let i = 0; i < shape.length; i++) total *= shape[i];
+  const Ctor = expectedDtype === 'int32' ? Int32Array : expectedDtype === 'uint8' ? Uint8Array : Float32Array;
+  const out = new Ctor(total);
+  let offset = 0;
+  function fill(node, depth) {
+    if (depth === shape.length - 1) {
+      for (let i = 0; i < node.length; i++) out[offset++] = node[i];
+    } else {
+      for (let i = 0; i < node.length; i++) fill(node[i], depth + 1);
+    }
+  }
+  if (total > 0) fill(input, 0);
+  return { data: out, shape };
+}
+
+/**
+ * Flatten (epochs, time, ...) -> (epochs*time, ...) for up to maxEpochs,
+ * returning boundary x-positions between epochs (matching Python `_concatenate_epochs`).
+ */
+function concatenateEpochs(YInput, BInput, maxEpochs = 20) {
+  const Yt = normalizeTensor(YInput, 'float32');
+  const Bt = normalizeTensor(BInput, 'int32');
+
+  if (Bt.shape.length === 1) {
+    const timePoints = Bt.shape[0];
+    const dims = Yt.shape.length >= 2 ? Yt.shape[1] : 1;
+    return {
+      Y: Yt.data,
+      B: Bt.data,
+      timePoints,
+      dims,
+      boundaries: [],
+    };
+  }
+
+  const totalEpochs = Bt.shape[0];
+  const timePerEpoch = Bt.shape[1];
+  const nEpochs = Math.min(totalEpochs, maxEpochs);
+  const dims = Yt.shape.length >= 3 ? Yt.shape[2] : 1;
+  const totalTime = nEpochs * timePerEpoch;
+
+  const YSlice = Yt.data.subarray(0, totalTime * dims);
+  const BSlice = Bt.data.subarray(0, totalTime);
+  const boundaries = new Float32Array(Math.max(0, nEpochs - 1));
+  for (let e = 1; e < nEpochs; e++) {
+    boundaries[e - 1] = e * timePerEpoch - 0.5;
+  }
+
+  return {
+    Y: YSlice,
+    B: BSlice,
+    timePoints: totalTime,
+    dims,
+    boundaries,
+  };
+}
+
+// ============================================================================
+// Fast Numerical Primitives
+// ============================================================================
+
+/**
+ * Deterministic PRNG (Mulberry32) for reproducible sampling in JS standalone mode.
+ */
+function createSeededRng(seed = 0) {
+  let state = (seed >>> 0) || 1;
+  return function nextFloat() {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * In-place Hoare Quickselect with median-of-three pivot.
+ * Rearranges `arr` so `arr[k]` holds the k-th smallest element in O(N) average time.
+ */
+function quickselectInPlace(arr, k, left = 0, right = arr.length - 1) {
+  while (right > left) {
+    // Median-of-three pivot selection prevents worst-case O(N^2) on sorted arrays
+    const mid = (left + right) >>> 1;
+    if (arr[mid] < arr[left]) {
+      const tmp = arr[left]; arr[left] = arr[mid]; arr[mid] = tmp;
+    }
+    if (arr[right] < arr[left]) {
+      const tmp = arr[left]; arr[left] = arr[right]; arr[right] = tmp;
+    }
+    if (arr[mid] < arr[right]) {
+      const tmp = arr[mid]; arr[mid] = arr[right]; arr[right] = tmp;
+    }
+    const pivot = arr[right];
+    let i = left;
+    let j = right - 1;
+    while (true) {
+      while (i <= j && arr[i] < pivot) i++;
+      while (j >= i && arr[j] > pivot) j--;
+      if (i >= j) break;
+      const tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp;
+      i++;
+      j--;
+    }
+    arr[right] = arr[i];
+    arr[i] = pivot;
+    if (i === k) return arr[k];
+    if (k < i) right = i - 1;
+    else left = i + 1;
+  }
+  return arr[k];
+}
+
+/**
+ * Linear-interpolated quantile matching NumPy's default `np.quantile(arr, q)`.
+ * Mutates `arr` in place for maximum speed and zero extra memory allocation.
+ */
+function quantileInPlace(arr, q) {
+  const n = arr.length;
+  if (n === 0) return NaN;
+  if (n === 1) return arr[0];
+  const clamped = Math.max(0, Math.min(1, q));
+  const pos = clamped * (n - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  const vLo = quickselectInPlace(arr, lo, 0, n - 1);
+  if (lo === hi) return vLo;
+  // Minimum of elements in [lo+1 .. n-1] gives the exact next order statistic in O(N - lo)
+  let vHi = arr[lo + 1];
+  for (let i = lo + 2; i < n; i++) {
+    if (arr[i] < vHi) vHi = arr[i];
+  }
+  return vLo + (vHi - vLo) * (pos - lo);
+}
+
+/**
+ * Compute percentile of |arr| without mutating the input array.
+ * For very large arrays (>250k), uses exact strided copy only if stride > 1 is requested;
+ * by default copies into a scratch Float32Array and runs O(N) quickselect.
+ */
+function absPercentile(arr, percentile) {
+  const n = arr.length;
+  if (n === 0) return 1.0;
+  const scratch = new Float32Array(n);
+  let count = 0;
+  for (let i = 0; i < n; i++) {
+    const v = Math.abs(arr[i]);
+    if (Number.isFinite(v)) scratch[count++] = v;
+  }
+  if (count === 0) return 1.0;
+  const view = count === n ? scratch : scratch.subarray(0, count);
+  return quantileInPlace(view, percentile / 100);
+}
+
+/**
+ * Pixel-exact M4 min-max decimation for 1D series y[start..end].
+ * Returns `{ xs: Float32Array, ys: Float32Array, length: number }`.
+ * When the slice is small enough, emits points directly; otherwise emits up to
+ * 4 points per pixel column (first, min, max, last) so spikes are never missed.
+ */
+function decimateSeriesMinMax(yArr, startIdx, endIdx, pixelWidth, stride = 1, offset = 0) {
+  const s = Math.max(0, startIdx | 0);
+  const e = Math.min(Math.floor((yArr.length - offset) / stride) - 1, endIdx | 0);
+  const count = e - s + 1;
+  if (count <= 0) return { xs: new Float32Array(0), ys: new Float32Array(0), length: 0 };
+
+  const buckets = Math.max(1, Math.floor(pixelWidth));
+  if (count <= buckets * 4) {
+    const xs = new Float32Array(count);
+    const ys = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      xs[i] = s + i;
+      ys[i] = yArr[(s + i) * stride + offset];
+    }
+    return { xs, ys, length: count };
+  }
+
+  const xs = new Float32Array(buckets * 4);
+  const ys = new Float32Array(buckets * 4);
+  let out = 0;
+  const step = count / buckets;
+
+  for (let b = 0; b < buckets; b++) {
+    const bStart = s + Math.floor(b * step);
+    const bEnd = Math.min(e, s + Math.floor((b + 1) * step) - 1);
+    if (bEnd < bStart) continue;
+
+    let firstIdx = bStart;
+    let firstVal = yArr[bStart * stride + offset];
+    let minIdx = bStart;
+    let minVal = firstVal;
+    let maxIdx = bStart;
+    let maxVal = firstVal;
+    let lastIdx = bEnd;
+    let lastVal = yArr[bEnd * stride + offset];
+
+    for (let i = bStart + 1; i <= bEnd; i++) {
+      const v = yArr[i * stride + offset];
+      if (!Number.isFinite(v)) continue;
+      if (!Number.isFinite(minVal) || v < minVal) {
+        minVal = v;
+        minIdx = i;
+      }
+      if (!Number.isFinite(maxVal) || v > maxVal) {
+        maxVal = v;
+        maxIdx = i;
+      }
+    }
+
+    // Emit in chronological x-order: first, then (min, max) sorted by index, then last
+    xs[out] = firstIdx; ys[out] = firstVal; out++;
+    if (minIdx < maxIdx) {
+      if (minIdx !== firstIdx) { xs[out] = minIdx; ys[out] = minVal; out++; }
+      if (maxIdx !== lastIdx) { xs[out] = maxIdx; ys[out] = maxVal; out++; }
+    } else {
+      if (maxIdx !== firstIdx) { xs[out] = maxIdx; ys[out] = maxVal; out++; }
+      if (minIdx !== lastIdx && minIdx !== maxIdx) { xs[out] = minIdx; ys[out] = minVal; out++; }
+    }
+    if (lastIdx !== firstIdx) {
+      xs[out] = lastIdx; ys[out] = lastVal; out++;
+    }
+  }
+  return { xs, ys, length: out };
+}
+
+// ============================================================================
+// Axis Ticks & Formatting
+// ============================================================================
+function computeNiceTicks(min, max, targetCount = 6) {
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return [0, 1];
+  if (min === max) {
+    const pad = Math.abs(min) * 0.1 || 1;
+    min -= pad;
+    max += pad;
+  }
+  if (min > max) { const t = min; min = max; max = t; }
+  const range = max - min;
+  const roughStep = range / Math.max(2, targetCount);
+  const mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
+  const norm = roughStep / mag;
+  let step;
+  if (norm < 1.5) step = 1 * mag;
+  else if (norm < 3) step = 2 * mag;
+  else if (norm < 7) step = 5 * mag;
+  else step = 10 * mag;
+
+  const start = Math.ceil(min / step - 1e-9) * step;
+  const ticks = [];
+  for (let v = start; v <= max + step * 1e-6; v += step) {
+    ticks.push(Math.abs(v) < step * 1e-9 ? 0 : Number(v.toPrecision(10)));
+    if (ticks.length > 50) break;
+  }
+  return ticks;
+}
+function computeLogTicks(minPos, maxPos) {
+  const eMin = Math.floor(Math.log10(Math.max(1e-12, minPos)));
+  const eMax = Math.ceil(Math.log10(Math.max(1e-12, maxPos)));
+  const ticks = [];
+  for (let e = eMin; e <= eMax; e++) {
+    const val = Math.pow(10, e);
+    if (val >= minPos * 0.999 && val <= maxPos * 1.001) ticks.push(val);
+  }
+  if (ticks.length < 2) {
+    for (let e = eMin; e <= eMax; e++) {
+      for (const m of [1, 2, 5]) {
+        const val = m * Math.pow(10, e);
+        if (val >= minPos * 0.99 && val <= maxPos * 1.01) ticks.push(val);
+      }
+    }
+  }
+  return ticks;
+}
+function formatTick(val) {
+  if (!Number.isFinite(val)) return '';
+  if (val === 0) return '0';
+  const abs = Math.abs(val);
+  if (abs >= 1e5 || (abs > 0 && abs < 1e-3)) {
+    return val.toExponential(1).replace(/\.0e/, 'e');
+  }
+  if (Number.isInteger(val)) return String(val);
+  return String(Number(val.toPrecision(4)));
+}
+
+// ============================================================================
+// DOM / HiDPI Canvas & Shared UI Chrome
+// ============================================================================
+
+let _stylesInjected = false;
+function ensurePlotStyles() {
+  if (_stylesInjected || typeof document === 'undefined') return;
+  _stylesInjected = true;
+  const style = document.createElement('style');
+  style.textContent = `
+    .bnp-card {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: #ffffff;
+      color: #1f2937;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      padding: 14px 16px 16px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+      box-sizing: border-box;
+      margin-bottom: 16px;
+    }
+    .bnp-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .bnp-title {
+      font-size: 15px;
+      font-weight: 600;
+      color: #111827;
+      margin: 0;
+    }
+    .bnp-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 12px;
+    }
+    .bnp-btn {
+      appearance: none;
+      border: 1px solid #d1d5db;
+      background: #f9fafb;
+      color: #374151;
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .bnp-btn:hover { background: #f3f4f6; border-color: #9ca3af; }
+    .bnp-btn.active { background: #1f2937; color: #ffffff; border-color: #1f2937; }
+    .bnp-badge {
+      font-size: 11px;
+      color: #4b5563;
+      background: #f3f4f6;
+      border-radius: 999px;
+      padding: 3px 8px;
+      font-variant-numeric: tabular-nums;
+    }
+    .bnp-canvas-wrap {
+      position: relative;
+      width: 100%;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .bnp-tooltip {
+      position: absolute;
+      pointer-events: none;
+      background: rgba(17, 24, 39, 0.92);
+      color: #f9fafb;
+      padding: 6px 9px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      line-height: 1.45;
+      white-space: pre;
+      z-index: 20;
+      display: none;
+      font-variant-numeric: tabular-nums;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+    }
+    .bnp-legend {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px 14px;
+      margin-top: 8px;
+      font-size: 12px;
+      color: #374151;
+    }
+    .bnp-legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+    .bnp-legend-item.clickable { cursor: pointer; user-select: none; }
+    .bnp-legend-item.clickable:hover { background: #f3f4f6; }
+    .bnp-legend-item.muted { opacity: 0.35; text-decoration: line-through; }
+    .bnp-swatch {
+      width: 14px;
+      height: 10px;
+      border-radius: 2px;
+      display: inline-block;
+      border: 1px solid rgba(0,0,0,0.12);
+    }
+    .bnp-line-swatch {
+      width: 18px;
+      height: 3px;
+      border-radius: 2px;
+      display: inline-block;
+    }
+    .bnp-slider-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: #374151;
+      font-variant-numeric: tabular-nums;
+    }
+  `;
+  document.head.appendChild(style);
+}
+function resolveContainer(container) {
+  if (typeof container === 'string') {
+    const el = document.querySelector(container);
+    if (!el) throw new Error(`Container not found: ${container}`);
+    return el;
+  }
+  return container;
+}
+function createCard(container, title) {
+  ensurePlotStyles();
+  const root = resolveContainer(container);
+  root.innerHTML = '';
+
+  const card = document.createElement('div');
+  card.className = 'bnp-card';
+
+  const header = document.createElement('div');
+  header.className = 'bnp-header';
+
+  const titleEl = document.createElement('h3');
+  titleEl.className = 'bnp-title';
+  titleEl.textContent = title || '';
+
+  const controls = document.createElement('div');
+  controls.className = 'bnp-controls';
+
+  const perfBadge = document.createElement('span');
+  perfBadge.className = 'bnp-badge';
+  perfBadge.textContent = '';
+
+  header.appendChild(titleEl);
+  header.appendChild(controls);
+  card.appendChild(header);
+  root.appendChild(card);
+
+  return { card, header, titleEl, controls, perfBadge };
+}
+function createHiDPICanvas(width, height) {
+  const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) ? Math.min(window.devicePixelRatio, 2) : 1;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+  canvas.style.display = 'block';
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { canvas, ctx, dpr, width, height };
+}
+function exportCanvasPNG(canvasOrGetter, filename = 'plot.png') {
+  const canvas = typeof canvasOrGetter === 'function' ? canvasOrGetter() : canvasOrGetter;
+  const url = canvas.toDataURL('image/png');
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+/**
+ * Create an offscreen HTMLCanvasElement populated directly from a Uint32Array of packed RGBA pixels.
+ */
+function createBufferCanvas(width, height, writePixels) {
+  const off = document.createElement('canvas');
+  off.width = width;
+  off.height = height;
+  const offCtx = off.getContext('2d');
+  const imgData = offCtx.createImageData(width, height);
+  const pixels32 = new Uint32Array(imgData.data.buffer);
+  writePixels(pixels32, width, height);
+  offCtx.putImageData(imgData, 0, 0);
+  return off;
+}
+
+/**
+ * Draw a vertical colorbar onto ctx at (x, y, w, h) using a 256-entry Uint32 LUT.
+ */
+function drawColorbar(ctx, lut, x, y, w, h, vmin, vmax, label = '') {
+  const bar = createBufferCanvas(1, 256, (pix) => {
+    for (let row = 0; row < 256; row++) {
+      pix[row] = lut[255 - row];
+    }
+  });
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(bar, x, y, w, h);
+  ctx.strokeStyle = '#9ca3af';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+
+  const ticks = computeNiceTicks(vmin, vmax, 5);
+  ctx.fillStyle = '#374151';
+  ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  const span = vmax - vmin || 1;
+  for (const t of ticks) {
+    const frac = (t - vmin) / span;
+    if (frac < -0.01 || frac > 1.01) continue;
+    const py = y + h * (1 - frac);
+    ctx.beginPath();
+    ctx.moveTo(x + w, py);
+    ctx.lineTo(x + w + 4, py);
+    ctx.stroke();
+    ctx.fillText(formatTick(t), x + w + 7, py);
+  }
+  if (label) {
+    ctx.save();
+    ctx.translate(x + w + 46, y + h / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillText(label, 0, 0);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+
+// ---- plot_loss.js ----
+/**
+ * Fast Canvas 2D implementation of `plot_loss`.
+ * Renders:
+ *   1. Training vs. Test L_Behavior + chance line
+ *   2. Training vs. Test Accuracy + chance line
+ *   3. Per-batch logarithmic loss (L_Markov, L_Behavior, Total) with M4 min-max
+ *      decimation so 100k+ batches render in < 2 ms with interactive zoom/hover.
+ */
+
+function drawLinePanel(ctx, box, seriesList, options) {
+  const { x, y, w, h } = box;
+  const {
+    xMin, xMax, yMin, yMax,
+    logY = false,
+    xLabel = '', yLabel = '',
+    title = '',
+    hline = null,
+    xOffset = 0,
+  } = options;
+
+  const xSpan = (xMax - xMin) || 1;
+  const logMin = logY ? Math.log10(Math.max(1e-12, yMin)) : 0;
+  const logMax = logY ? Math.log10(Math.max(1e-12, yMax)) : 1;
+  const ySpan = logY ? ((logMax - logMin) || 1) : ((yMax - yMin) || 1);
+
+  const mapX = (vx) => x + ((vx - xMin) / xSpan) * w;
+  const mapY = (vy) => {
+    if (logY) {
+      const lv = Math.log10(Math.max(1e-12, vy));
+      return y + h - ((lv - logMin) / ySpan) * h;
+    }
+    return y + h - ((vy - yMin) / ySpan) * h;
+  };
+
+  // Panel background
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(x, y, w, h);
+
+  // Grid & ticks
+  const xTicks = computeNiceTicks(xMin, xMax, Math.max(3, Math.floor(w / 85)));
+  const yTicks = logY
+    ? computeLogTicks(yMin, yMax)
+    : computeNiceTicks(yMin, yMax, Math.max(3, Math.floor(h / 45)));
+
+  ctx.save();
+  ctx.strokeStyle = '#e5e7eb';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (const tx of xTicks) {
+    const px = Math.round(mapX(tx)) + 0.5;
+    if (px >= x && px <= x + w) {
+      ctx.moveTo(px, y);
+      ctx.lineTo(px, y + h);
+    }
+  }
+  for (const ty of yTicks) {
+    const py = Math.round(mapY(ty)) + 0.5;
+    if (py >= y && py <= y + h) {
+      ctx.moveTo(x, py);
+      ctx.lineTo(x + w, py);
+    }
+  }
+  ctx.stroke();
+
+  // Clip plot area
+  ctx.beginPath();
+  ctx.rect(x, y, w, h);
+  ctx.clip();
+
+  // Optional horizontal reference line (chance level)
+  if (hline && Number.isFinite(hline.value)) {
+    const py = mapY(hline.value);
+    ctx.save();
+    ctx.strokeStyle = hline.color || '#6b7280';
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.moveTo(x, py);
+    ctx.lineTo(x + w, py);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Series lines (M4 pixel-exact decimation)
+  const iStart = Math.max(0, Math.floor(xMin - xOffset));
+  const iEnd = Math.ceil(xMax - xOffset);
+  for (const s of seriesList) {
+    const dec = decimateSeriesMinMax(s.data, iStart, iEnd, w, s.stride || 1, s.offset || 0);
+    if (dec.length === 0) continue;
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = s.lineWidth || 1.7;
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < dec.length; i++) {
+      const val = dec.ys[i];
+      if (!Number.isFinite(val) || (logY && val <= 0)) {
+        started = false;
+        continue;
+      }
+      const px = mapX(dec.xs[i] + xOffset);
+      const py = mapY(val);
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Axes border
+  ctx.strokeStyle = '#9ca3af';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+
+  // Tick labels
+  ctx.fillStyle = '#4b5563';
+  ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  for (const tx of xTicks) {
+    const px = mapX(tx);
+    if (px >= x - 2 && px <= x + w + 2) {
+      ctx.fillText(formatTick(tx), px, y + h + 5);
+    }
+  }
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  for (const ty of yTicks) {
+    const py = mapY(ty);
+    if (py >= y - 2 && py <= y + h + 2) {
+      ctx.fillText(formatTick(ty), x - 6, py);
+    }
+  }
+
+  // Axis labels & panel title
+  ctx.fillStyle = '#1f2937';
+  ctx.font = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  if (xLabel) {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(xLabel, x + w / 2, y + h + 22);
+  }
+  if (yLabel) {
+    ctx.save();
+    ctx.translate(x - 46, y + h / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(yLabel, 0, 0);
+    ctx.restore();
+  }
+  if (title) {
+    ctx.font = '600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(title, x, y - 6);
+  }
+
+  // In-panel legend (top-right or bottom-right)
+  const legendItems = seriesList.map((s) => ({ label: s.label, color: s.color, dashed: false }));
+  if (hline && hline.label) {
+    legendItems.push({ label: hline.label, color: hline.color || '#6b7280', dashed: true });
+  }
+  ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  let maxTextW = 0;
+  for (const item of legendItems) {
+    maxTextW = Math.max(maxTextW, ctx.measureText(item.label).width);
+  }
+  const legW = maxTextW + 34;
+  const legH = legendItems.length * 17 + 10;
+  const legX = x + w - legW - 8;
+  const legY = options.legendPos === 'bottom-right' ? (y + h - legH - 8) : (y + 8);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.88)';
+  ctx.strokeStyle = '#e5e7eb';
+  ctx.lineWidth = 1;
+  ctx.fillRect(legX, legY, legW, legH);
+  ctx.strokeRect(legX + 0.5, legY + 0.5, legW - 1, legH - 1);
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  for (let i = 0; i < legendItems.length; i++) {
+    const item = legendItems[i];
+    const iy = legY + 13 + i * 17;
+    ctx.save();
+    ctx.strokeStyle = item.color;
+    ctx.lineWidth = 2;
+    if (item.dashed) ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(legX + 7, iy);
+    ctx.lineTo(legX + 23, iy);
+    ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = '#1f2937';
+    ctx.fillText(item.label, legX + 28, iy);
+  }
+
+  return { mapX, mapY };
+}
+
+function scanMinMax(arr, stride, offset, iStart, iEnd, positiveOnly = false) {
+  let lo = Infinity;
+  let hi = -Infinity;
+  const n = Math.floor((arr.length - offset) / stride);
+  const s = Math.max(0, iStart | 0);
+  const e = Math.min(n - 1, iEnd | 0);
+  for (let i = s; i <= e; i++) {
+    const v = arr[i * stride + offset];
+    if (!Number.isFinite(v)) continue;
+    if (positiveOnly && v <= 0) continue;
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  return [lo, hi];
+}
+
+/**
+ * Plot training/test epoch curves (loss & accuracy) and logarithmic per-batch losses.
+ *
+ * @param {HTMLElement|string} container
+ * @param {Object} params
+ *   - historyPerEpoch: shape (N_epochs, 4) -> [trainLoss, trainAcc, testLoss, testAcc]
+ *   - allLosses: shape (N_batches, 3) -> [markovLoss, behaviorLoss, totalLoss]
+ *   - chanceLoss: number
+ *   - numberOfTargetCategories: number
+ *   - chanceAccuracy: number
+ *   - gamma: number
+ *   - title?: string
+ *   - width?: number
+ */
+function plotLoss(container, params) {
+  const {
+    historyPerEpoch,
+    allLosses,
+    chanceLoss,
+    numberOfTargetCategories,
+    chanceAccuracy,
+    gamma = 0.9,
+    title = 'Trainingsverlauf (Loss & Genauigkeit)',
+    width: explicitWidth,
+  } = params;
+
+  const t0 = performance.now();
+  const histT = normalizeTensor(historyPerEpoch, 'float32');
+  const lossT = normalizeTensor(allLosses, 'float32');
+
+  const nEpochs = histT.shape[0] || 0;
+  const histCols = histT.shape[1] || 4;
+  const nBatches = lossT.shape[0] || 0;
+  const lossCols = lossT.shape[1] || 3;
+
+  const { card, controls, perfBadge } = createCard(container, title);
+  const wrap = document.createElement('div');
+  wrap.className = 'bnp-canvas-wrap';
+  card.appendChild(wrap);
+
+  const tooltip = document.createElement('div');
+  tooltip.className = 'bnp-tooltip';
+  wrap.appendChild(tooltip);
+
+  const width = explicitWidth || Math.max(760, Math.min(1200, (wrap.clientWidth || 980)));
+  const topH = 260;
+  const botH = 240;
+  const gapY = 58;
+  const padL = 64;
+  const padR = 20;
+  const padT = 26;
+  const padB = 46;
+  const gapX = 68;
+  const totalHeight = padT + topH + gapY + botH + padB;
+
+  const { canvas, ctx } = createHiDPICanvas(width, totalHeight);
+  wrap.appendChild(canvas);
+
+  const halfW = Math.floor((width - padL - padR - gapX) / 2);
+  const lossBox = { x: padL, y: padT, w: halfW, h: topH };
+  const accBox = { x: padL + halfW + gapX, y: padT, w: halfW, h: topH };
+  const batchBox = { x: padL, y: padT + topH + gapY, w: width - padL - padR, h: botH };
+
+  // Build batch series based on gamma (exact parity with plot.py)
+  const batchSeries = [];
+  if (gamma > 0 && lossCols >= 1) {
+    batchSeries.push({
+      data: lossT.data, stride: lossCols, offset: 0,
+      color: SEABORN_DEEP[0], label: 'L_Markov (× γ)',
+    });
+  }
+  if (gamma < 1 && lossCols >= 2) {
+    batchSeries.push({
+      data: lossT.data, stride: lossCols, offset: 1,
+      color: SEABORN_DEEP[1], label: 'L_Behavior (× 1-γ)',
+    });
+  }
+  if (gamma > 0 && gamma < 1 && lossCols >= 3) {
+    batchSeries.push({
+      data: lossT.data, stride: lossCols, offset: 2,
+      color: SEABORN_DEEP[2], label: 'Total loss L',
+    });
+  }
+
+  const lossSeries = [
+    { data: histT.data, stride: histCols, offset: 0, color: SEABORN_DEEP[0], label: 'Training' },
+    { data: histT.data, stride: histCols, offset: 2, color: SEABORN_DEEP[1], label: 'Test' },
+  ];
+  const accSeries = [
+    { data: histT.data, stride: histCols, offset: 1, color: SEABORN_DEEP[0], label: 'Training' },
+    { data: histT.data, stride: histCols, offset: 3, color: SEABORN_DEEP[1], label: 'Test' },
+  ];
+
+  // Interactive zoom state for batch panel
+  let batchXMin = 0;
+  let batchXMax = Math.max(1, nBatches - 1);
+  let hoverState = null;
+
+  function render() {
+    const frameStart = performance.now();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, totalHeight);
+
+    // 1) Epoch Loss panel
+    const [lMin0, lMax0] = scanMinMax(histT.data, histCols, 0, 0, nEpochs - 1);
+    const [lMin1, lMax1] = scanMinMax(histT.data, histCols, 2, 0, nEpochs - 1);
+    let yMinL = Math.min(lMin0, lMin1, chanceLoss);
+    let yMaxL = Math.max(lMax0, lMax1, chanceLoss);
+    if (!Number.isFinite(yMinL)) { yMinL = 0; yMaxL = 1; }
+    const padLRange = (yMaxL - yMinL) * 0.08 || 0.1;
+
+    const lossMap = drawLinePanel(ctx, lossBox, lossSeries, {
+      xMin: 1,
+      xMax: Math.max(2, nEpochs),
+      yMin: yMinL - padLRange,
+      yMax: yMaxL + padLRange,
+      xOffset: 1,
+      xLabel: 'Trainingsepoche',
+      yLabel: 'L_Behavior',
+      title: 'Behavior Loss pro Epoche',
+      hline: { value: chanceLoss, label: `Raten: ln(${numberOfTargetCategories})` },
+    });
+
+    // 2) Epoch Accuracy panel
+    const [aMin0, aMax0] = scanMinMax(histT.data, histCols, 1, 0, nEpochs - 1);
+    const [aMin1, aMax1] = scanMinMax(histT.data, histCols, 3, 0, nEpochs - 1);
+    let yMinA = Math.min(aMin0, aMin1, chanceAccuracy);
+    let yMaxA = Math.max(aMax0, aMax1, chanceAccuracy);
+    if (!Number.isFinite(yMinA)) { yMinA = 0; yMaxA = 1; }
+    const padARange = (yMaxA - yMinA) * 0.08 || 0.05;
+
+    const accMap = drawLinePanel(ctx, accBox, accSeries, {
+      xMin: 1,
+      xMax: Math.max(2, nEpochs),
+      yMin: Math.max(0, yMinA - padARange),
+      yMax: Math.min(1, yMaxA + padARange),
+      xOffset: 1,
+      xLabel: 'Trainingsepoche',
+      yLabel: 'Genauigkeit',
+      title: 'Genauigkeit pro Epoche',
+      legendPos: 'bottom-right',
+      hline: { value: chanceAccuracy, label: `Raten: 1/${numberOfTargetCategories}` },
+    });
+
+    // 3) Batch Loss (log scale)
+    let bLo = Infinity;
+    let bHi = -Infinity;
+    for (const s of batchSeries) {
+      const [lo, hi] = scanMinMax(s.data, s.stride, s.offset, Math.floor(batchXMin), Math.ceil(batchXMax), true);
+      if (lo < bLo) bLo = lo;
+      if (hi > bHi) bHi = hi;
+    }
+    if (!Number.isFinite(bLo) || bLo <= 0) { bLo = 1e-3; bHi = 1; }
+    const batchMap = drawLinePanel(ctx, batchBox, batchSeries, {
+      xMin: batchXMin,
+      xMax: batchXMax,
+      yMin: bLo * 0.85,
+      yMax: bHi * 1.15,
+      logY: true,
+      xOffset: 0,
+      xLabel: 'Batch (Scroll zum Zoomen, Ziehen zum Verschieben)',
+      yLabel: 'Loss (log)',
+      title: `Loss pro Batch (${nBatches.toLocaleString()} Batches, γ = ${gamma})`,
+    });
+
+    // Crosshair overlay
+    if (hoverState) {
+      const { box, px } = hoverState;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(17, 24, 39, 0.35)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(px, box.y);
+      ctx.lineTo(px, box.y + box.h);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const dt = performance.now() - frameStart;
+    perfBadge.textContent = `${nBatches.toLocaleString()} Batches · ${dt.toFixed(1)} ms`;
+    return { lossMap, accMap, batchMap };
+  }
+
+  // Controls
+  const resetBtn = document.createElement('button');
+  resetBtn.className = 'bnp-btn';
+  resetBtn.textContent = 'Reset Zoom';
+  resetBtn.onclick = () => {
+    batchXMin = 0;
+    batchXMax = Math.max(1, nBatches - 1);
+    render();
+  };
+
+  const pngBtn = document.createElement('button');
+  pngBtn.className = 'bnp-btn';
+  pngBtn.textContent = 'PNG';
+  pngBtn.onclick = () => exportCanvasPNG(canvas, 'plot_loss.png');
+
+  controls.appendChild(perfBadge);
+  controls.appendChild(resetBtn);
+  controls.appendChild(pngBtn);
+
+  // Interactions (drag pan & wheel zoom on batch plot, hover on all panels)
+  let dragging = false;
+  let dragStartX = 0;
+  let dragStartMin = 0;
+  let dragStartMax = 0;
+
+  function inBox(mx, my, b) {
+    return mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h;
+  }
+
+  canvas.addEventListener('mousedown', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    if (inBox(mx, my, batchBox)) {
+      dragging = true;
+      dragStartX = mx;
+      dragStartMin = batchXMin;
+      dragStartMax = batchXMax;
+      canvas.style.cursor = 'grabbing';
+    }
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (dragging) {
+      dragging = false;
+      canvas.style.cursor = 'default';
+    }
+  });
+
+  canvas.addEventListener('mousemove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+
+    if (dragging) {
+      const span = dragStartMax - dragStartMin;
+      const dx = ((mx - dragStartX) / batchBox.w) * span;
+      let nextMin = dragStartMin - dx;
+      let nextMax = dragStartMax - dx;
+      if (nextMin < 0) { nextMax -= nextMin; nextMin = 0; }
+      if (nextMax > nBatches - 1) { nextMin -= (nextMax - (nBatches - 1)); nextMax = nBatches - 1; }
+      batchXMin = Math.max(0, nextMin);
+      batchXMax = Math.min(Math.max(1, nBatches - 1), nextMax);
+      render();
+      return;
+    }
+
+    let text = '';
+    let activeBox = null;
+    if (inBox(mx, my, lossBox) && nEpochs > 0) {
+      activeBox = lossBox;
+      const idx = Math.max(0, Math.min(nEpochs - 1, Math.round(((mx - lossBox.x) / lossBox.w) * (nEpochs - 1))));
+      text = `Epoche ${idx + 1}\nTraining: ${histT.data[idx * histCols].toFixed(4)}\nTest:     ${histT.data[idx * histCols + 2].toFixed(4)}`;
+    } else if (inBox(mx, my, accBox) && nEpochs > 0) {
+      activeBox = accBox;
+      const idx = Math.max(0, Math.min(nEpochs - 1, Math.round(((mx - accBox.x) / accBox.w) * (nEpochs - 1))));
+      text = `Epoche ${idx + 1}\nTraining: ${(histT.data[idx * histCols + 1] * 100).toFixed(2)}%\nTest:     ${(histT.data[idx * histCols + 3] * 100).toFixed(2)}%`;
+    } else if (inBox(mx, my, batchBox) && nBatches > 0) {
+      activeBox = batchBox;
+      const idx = Math.max(0, Math.min(nBatches - 1, Math.round(batchXMin + ((mx - batchBox.x) / batchBox.w) * (batchXMax - batchXMin))));
+      const lines = [`Batch ${idx}`];
+      for (const s of batchSeries) {
+        lines.push(`${s.label}: ${s.data[idx * s.stride + s.offset].toExponential(3)}`);
+      }
+      text = lines.join('\n');
+    }
+
+    if (activeBox) {
+      hoverState = { box: activeBox, px: mx };
+      tooltip.textContent = text;
+      tooltip.style.display = 'block';
+      const left = Math.min(width - 190, mx + 12);
+      const top = Math.max(4, my - 12);
+      tooltip.style.left = `${left}px`;
+      tooltip.style.top = `${top}px`;
+      render();
+    } else if (hoverState) {
+      hoverState = null;
+      tooltip.style.display = 'none';
+      render();
+    }
+  });
+
+  canvas.addEventListener('mouseleave', () => {
+    hoverState = null;
+    tooltip.style.display = 'none';
+    render();
+  });
+
+  canvas.addEventListener('wheel', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    if (!inBox(mx, my, batchBox) || nBatches < 3) return;
+    e.preventDefault();
+    const frac = (mx - batchBox.x) / batchBox.w;
+    const center = batchXMin + frac * (batchXMax - batchXMin);
+    const factor = e.deltaY < 0 ? 0.78 : 1.28;
+    const newSpan = Math.max(10, Math.min(nBatches - 1, (batchXMax - batchXMin) * factor));
+    batchXMin = Math.max(0, center - frac * newSpan);
+    batchXMax = Math.min(nBatches - 1, batchXMin + newSpan);
+    if (batchXMax - batchXMin < newSpan) batchXMin = Math.max(0, batchXMax - newSpan);
+    render();
+  }, { passive: false });
+
+  render();
+  return {
+    canvas,
+    render,
+    elapsedMs: performance.now() - t0,
+  };
+}
+
+
+// ---- plot_heatmaps.js ----
+/**
+ * Fast Canvas 2D implementations of:
+ *   - `plottingNeuronalBehavioural`: EEG activity heatmap + category color strip
+ *   - `plotLatentTimeseries`: latent coordinate curves overlaid on category color bands
+ *
+ * Performance:
+ * - Direct Uint32Array writes into offscreen ImageData via 256-entry RGB LUTs (zero fillRect loops)
+ * - Blitted with hardware-accelerated drawImage + imageSmoothingEnabled = false
+ * - O(N) Quickselect 99th-percentile auto-scaling
+ * - Pixel-exact M4 min-max decimation for latent curves
+ * - Interactive horizontal zoom/pan + exact hover readouts at 60 FPS
+ */
+
+function attachCategoryLegend(card, stateNames, light = true) {
+  if (!stateNames || stateNames.length === 0) return;
+  const colors = categoryColors(stateNames.length, light);
+  const leg = document.createElement('div');
+  leg.className = 'bnp-legend';
+  for (let i = 0; i < stateNames.length; i++) {
+    const item = document.createElement('span');
+    item.className = 'bnp-legend-item';
+    const swatch = document.createElement('span');
+    swatch.className = 'bnp-swatch';
+    swatch.style.background = colors[i];
+    item.appendChild(swatch);
+    item.appendChild(document.createTextNode(stateNames[i]));
+    leg.appendChild(item);
+  }
+  card.appendChild(leg);
+}
+
+/**
+ * EEG activity heatmap (top) + category strip (bottom), matching Python `plotting_neuronal_behavioural`.
+ *
+ * Accepts:
+ *   - X: shape (epochs, channels, time) OR (time, channels)
+ *   - B: shape (epochs, time) OR (time,)
+ *   - stateNames?: string[]
+ *   - vmin?, vmax?: number | null
+ *   - maxEpochs?: number (default 20)
+ *   - title?: string
+ */
+function plottingNeuronalBehavioural(container, params) {
+  const {
+    X: XInput,
+    B: BInput,
+    stateNames = null,
+    vmin: vminOpt = null,
+    vmax: vmaxOpt = null,
+    maxEpochs = 20,
+    title = 'EEG-Aktivität & Kategorien',
+    width: explicitWidth,
+  } = params;
+
+  const t0 = performance.now();
+  const Xt = normalizeTensor(XInput, 'float32');
+  const Bt = normalizeTensor(BInput, 'int32');
+
+  let nChannels = 0;
+  let totalTime = 0;
+  let timePerEpoch = 0;
+  let epochBoundaries = [];
+  let flatX; // laid out as (channel, totalTime) for cache-linear ImageData row writes!
+  let flatB;
+
+  if (Xt.shape.length === 3) {
+    const nEpochs = Math.min(Xt.shape[0], maxEpochs);
+    nChannels = Xt.shape[1];
+    timePerEpoch = Xt.shape[2];
+    totalTime = nEpochs * timePerEpoch;
+    flatX = new Float32Array(nChannels * totalTime);
+    const src = Xt.data;
+    const epochStride = nChannels * timePerEpoch;
+
+    // Transpose (epoch, channel, t) -> (channel, epoch * timePerEpoch + t)
+    for (let e = 0; e < nEpochs; e++) {
+      const eBase = e * epochStride;
+      const tOffset = e * timePerEpoch;
+      for (let ch = 0; ch < nChannels; ch++) {
+        const srcOff = eBase + ch * timePerEpoch;
+        const dstOff = ch * totalTime + tOffset;
+        flatX.set(src.subarray(srcOff, srcOff + timePerEpoch), dstOff);
+      }
+    }
+    flatB = Bt.data.subarray(0, totalTime);
+    epochBoundaries = new Float32Array(Math.max(0, nEpochs - 1));
+    for (let e = 1; e < nEpochs; e++) {
+      epochBoundaries[e - 1] = e * timePerEpoch - 0.5;
+    }
+  } else {
+    // 2D input: (time, channels) -> transpose to (channels, time)
+    totalTime = Xt.shape[0];
+    nChannels = Xt.shape[1] || 1;
+    flatX = new Float32Array(nChannels * totalTime);
+    const src = Xt.data;
+    for (let t = 0; t < totalTime; t++) {
+      const tOff = t * nChannels;
+      for (let ch = 0; ch < nChannels; ch++) {
+        flatX[ch * totalTime + t] = src[tOff + ch];
+      }
+    }
+    flatB = Bt.data.subarray(0, totalTime);
+  }
+
+  let vmin = vminOpt;
+  let vmax = vmaxOpt;
+  if (vmin == null || vmax == null) {
+    const limit = absPercentile(flatX, 99) || 1.0;
+    vmin = -limit;
+    vmax = limit;
+  }
+
+  let numberOfCategories = stateNames ? stateNames.length : 1;
+  if (!stateNames) {
+    let maxB = 0;
+    for (let i = 0; i < flatB.length; i++) {
+      if (flatB[i] > maxB) maxB = flatB[i];
+    }
+    numberOfCategories = maxB + 1;
+  }
+
+  // Pre-render full-resolution heatmaps into offscreen ImageData buffers ONCE!
+  const rdbuLut = getRdBuReversedLUT();
+  const catLut = buildCategoryLUT(numberOfCategories, true);
+  const invSpan = 255 / ((vmax - vmin) || 1);
+
+  const eegBuffer = createBufferCanvas(totalTime, nChannels, (pix) => {
+    const len = flatX.length;
+    for (let i = 0; i < len; i++) {
+      const idx = Math.max(0, Math.min(255, Math.round((flatX[i] - vmin) * invSpan)));
+      pix[i] = rdbuLut[idx];
+    }
+  });
+
+  const catBuffer = createBufferCanvas(totalTime, 1, (pix) => {
+    const nCat = catLut.length;
+    for (let t = 0; t < totalTime; t++) {
+      const c = flatB[t];
+      pix[t] = catLut[(c >= 0 && c < nCat) ? c : 0];
+    }
+  });
+
+  const prepMs = performance.now() - t0;
+
+  // Layout
+  const { card, controls, perfBadge } = createCard(container, title);
+  const wrap = document.createElement('div');
+  wrap.className = 'bnp-canvas-wrap';
+  card.appendChild(wrap);
+
+  const tooltip = document.createElement('div');
+  tooltip.className = 'bnp-tooltip';
+  wrap.appendChild(tooltip);
+
+  const width = explicitWidth || Math.max(760, Math.min(1200, wrap.clientWidth || 980));
+  const padL = 62;
+  const padR = 82; // room for colorbar
+  const padT = 12;
+  const padB = 46;
+  const eegH = 260;
+  const gapY = 12;
+  const catH = 52;
+  const totalHeight = padT + eegH + gapY + catH + padB;
+
+  const plotW = width - padL - padR;
+  const eegBox = { x: padL, y: padT, w: plotW, h: eegH };
+  const catBox = { x: padL, y: padT + eegH + gapY, w: plotW, h: catH };
+
+  const { canvas, ctx } = createHiDPICanvas(width, totalHeight);
+  wrap.appendChild(canvas);
+
+  attachCategoryLegend(card, stateNames, true);
+
+  // Interactive horizontal view window [xStart, xEnd] in sample indices
+  let xStart = 0;
+  let xEnd = totalTime;
+  let hoverX = null;
+
+  function render() {
+    const f0 = performance.now();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, totalHeight);
+
+    const viewSpan = Math.max(1, xEnd - xStart);
+
+    // 1) Blit visible slice of EEG heatmap
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(
+      eegBuffer,
+      xStart, 0, viewSpan, nChannels,
+      eegBox.x, eegBox.y, eegBox.w, eegBox.h
+    );
+    // 2) Blit visible slice of Category strip
+    ctx.drawImage(
+      catBuffer,
+      xStart, 0, viewSpan, 1,
+      catBox.x, catBox.y, catBox.w, catBox.h
+    );
+    ctx.restore();
+
+    // Epoch boundaries (single batched stroke per panel)
+    if (epochBoundaries.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      for (let i = 0; i < epochBoundaries.length; i++) {
+        const b = epochBoundaries[i];
+        if (b < xStart || b > xEnd) continue;
+        const px = eegBox.x + ((b - xStart) / viewSpan) * eegBox.w;
+        ctx.moveTo(px, eegBox.y);
+        ctx.lineTo(px, eegBox.y + eegBox.h);
+        ctx.moveTo(px, catBox.y);
+        ctx.lineTo(px, catBox.y + catBox.h);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Borders
+    ctx.strokeStyle = '#9ca3af';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(eegBox.x + 0.5, eegBox.y + 0.5, eegBox.w - 1, eegBox.h - 1);
+    ctx.strokeRect(catBox.x + 0.5, catBox.y + 0.5, catBox.w - 1, catBox.h - 1);
+
+    // Y ticks for EEG channels
+    const yTicks = computeNiceTicks(0, Math.max(1, nChannels - 1), 6);
+    ctx.fillStyle = '#4b5563';
+    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const ch of yTicks) {
+      if (ch < 0 || ch > nChannels - 1) continue;
+      const py = eegBox.y + ((ch + 0.5) / nChannels) * eegBox.h;
+      ctx.fillText(String(Math.round(ch)), eegBox.x - 6, py);
+    }
+
+    // X ticks below category strip
+    const xTicks = computeNiceTicks(xStart, xEnd - 1, Math.max(4, Math.floor(plotW / 100)));
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (const tx of xTicks) {
+      const px = eegBox.x + ((tx - xStart) / viewSpan) * eegBox.w;
+      if (px >= eegBox.x - 2 && px <= eegBox.x + eegBox.w + 2) {
+        ctx.fillText(formatTick(tx), px, catBox.y + catBox.h + 5);
+      }
+    }
+
+    // Axis labels
+    ctx.fillStyle = '#1f2937';
+    ctx.font = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Zeitpunkt (Epochen aneinandergereiht · Scroll zum Zoomen)', eegBox.x + eegBox.w / 2, catBox.y + catBox.h + 23);
+
+    ctx.save();
+    ctx.translate(18, eegBox.y + eegBox.h / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('Kanal', 0, 0);
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(18, catBox.y + catBox.h / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('Kategorie', 0, 0);
+    ctx.restore();
+
+    // Colorbar for EEG
+    drawColorbar(ctx, rdbuLut, eegBox.x + eegBox.w + 12, eegBox.y, 14, eegBox.h, vmin, vmax);
+
+    // Crosshair
+    if (hoverX !== null) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(17, 24, 39, 0.5)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hoverX, eegBox.y);
+      ctx.lineTo(hoverX, catBox.y + catBox.h);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const drawMs = performance.now() - f0;
+    perfBadge.textContent = `${nChannels}×${totalTime.toLocaleString()} · Init ${prepMs.toFixed(1)} ms · Draw ${drawMs.toFixed(1)} ms`;
+  }
+
+  // Controls
+  const resetBtn = document.createElement('button');
+  resetBtn.className = 'bnp-btn';
+  resetBtn.textContent = 'Reset Zoom';
+  resetBtn.onclick = () => { xStart = 0; xEnd = totalTime; render(); };
+
+  const pngBtn = document.createElement('button');
+  pngBtn.className = 'bnp-btn';
+  pngBtn.textContent = 'PNG';
+  pngBtn.onclick = () => exportCanvasPNG(canvas, 'neuronal_behavioural.png');
+
+  controls.appendChild(perfBadge);
+  controls.appendChild(resetBtn);
+  controls.appendChild(pngBtn);
+
+  // Interactive pan & zoom + hover
+  let dragging = false;
+  let dragX0 = 0;
+  let dragS0 = 0;
+  let dragE0 = 0;
+
+  canvas.addEventListener('mousedown', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    if (mx >= eegBox.x && mx <= eegBox.x + eegBox.w) {
+      dragging = true;
+      dragX0 = mx;
+      dragS0 = xStart;
+      dragE0 = xEnd;
+      canvas.style.cursor = 'grabbing';
+    }
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (dragging) { dragging = false; canvas.style.cursor = 'default'; }
+  });
+
+  canvas.addEventListener('mousemove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+
+    if (dragging) {
+      const span = dragE0 - dragS0;
+      const dx = ((mx - dragX0) / eegBox.w) * span;
+      let ns = dragS0 - dx;
+      let ne = dragE0 - dx;
+      if (ns < 0) { ne -= ns; ns = 0; }
+      if (ne > totalTime) { ns -= (ne - totalTime); ne = totalTime; }
+      xStart = Math.max(0, ns);
+      xEnd = Math.min(totalTime, ne);
+      render();
+      return;
+    }
+
+    const inX = mx >= eegBox.x && mx <= eegBox.x + eegBox.w;
+    const inEEG = inX && my >= eegBox.y && my <= eegBox.y + eegBox.h;
+    const inCat = inX && my >= catBox.y && my <= catBox.y + catBox.h;
+    if (inEEG || inCat) {
+      const tIdx = Math.max(0, Math.min(totalTime - 1, Math.floor(xStart + ((mx - eegBox.x) / eegBox.w) * (xEnd - xStart))));
+      const cat = flatB[tIdx];
+      const catName = (stateNames && stateNames[cat]) ? stateNames[cat] : `Kategorie ${cat}`;
+      const epLine = timePerEpoch > 0 ? `Epoche ${Math.floor(tIdx / timePerEpoch)} · t=${tIdx % timePerEpoch}\n` : '';
+      let info = `${epLine}Index: ${tIdx}\nKategorie: ${catName}`;
+      if (inEEG) {
+        const ch = Math.max(0, Math.min(nChannels - 1, Math.floor(((my - eegBox.y) / eegBox.h) * nChannels)));
+        const val = flatX[ch * totalTime + tIdx];
+        info = `Kanal: ${ch}\nWert: ${val.toFixed(4)}\n${info}`;
+      }
+      hoverX = mx;
+      tooltip.textContent = info;
+      tooltip.style.display = 'block';
+      tooltip.style.left = `${Math.min(width - 190, mx + 12)}px`;
+      tooltip.style.top = `${Math.max(4, my - 12)}px`;
+      render();
+    } else if (hoverX !== null) {
+      hoverX = null;
+      tooltip.style.display = 'none';
+      render();
+    }
+  });
+
+  canvas.addEventListener('mouseleave', () => {
+    hoverX = null;
+    tooltip.style.display = 'none';
+    render();
+  });
+
+  canvas.addEventListener('wheel', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    if (mx < eegBox.x || mx > eegBox.x + eegBox.w) return;
+    e.preventDefault();
+    const frac = (mx - eegBox.x) / eegBox.w;
+    const center = xStart + frac * (xEnd - xStart);
+    const factor = e.deltaY < 0 ? 0.78 : 1.28;
+    const newSpan = Math.max(20, Math.min(totalTime, (xEnd - xStart) * factor));
+    xStart = Math.max(0, center - frac * newSpan);
+    xEnd = Math.min(totalTime, xStart + newSpan);
+    if (xEnd - xStart < newSpan) xStart = Math.max(0, xEnd - newSpan);
+    render();
+  }, { passive: false });
+
+  render();
+  return {
+    canvas,
+    render,
+    vmin,
+    vmax,
+    elapsedMs: performance.now() - t0,
+  };
+}
+
+/**
+ * Plot latent coordinates over time backed by category pastel color bands.
+ * Matches Python `plot_latent_timeseries(Y, B, state_names, max_epochs=20, title=None)`.
+ */
+function plotLatentTimeseries(container, params) {
+  const {
+    Y: YInput,
+    B: BInput,
+    stateNames,
+    maxEpochs = 20,
+    title = 'Latenter Raum über die Zeit',
+    width: explicitWidth,
+  } = params;
+
+  const t0 = performance.now();
+  const { Y, B, timePoints, dims, boundaries } = concatenateEpochs(YInput, BInput, maxEpochs);
+  const numberOfCategories = stateNames.length;
+
+  let maxAbs = 0;
+  for (let i = 0; i < Y.length; i++) {
+    const a = Math.abs(Y[i]);
+    if (a > maxAbs) maxAbs = a;
+  }
+  const yLimit = 1.1 * (maxAbs || 1);
+
+  // Pre-build 1px-tall category band image once (< 0.2 ms)
+  const catLut = buildCategoryLUT(numberOfCategories, true);
+  const bgBuffer = createBufferCanvas(Math.max(1, timePoints), 1, (pix) => {
+    for (let t = 0; t < timePoints; t++) {
+      const c = B[t];
+      pix[t] = catLut[(c >= 0 && c < numberOfCategories) ? c : 0];
+    }
+  });
+
+  const lineStyles = [
+    { color: '#111111', dash: [] },
+    { color: '#555555', dash: [6, 4] },
+    { color: '#777777', dash: [2, 3] },
+  ];
+
+  const { card, controls, perfBadge } = createCard(container, title);
+  const wrap = document.createElement('div');
+  wrap.className = 'bnp-canvas-wrap';
+  card.appendChild(wrap);
+
+  const tooltip = document.createElement('div');
+  tooltip.className = 'bnp-tooltip';
+  wrap.appendChild(tooltip);
+
+  const width = explicitWidth || Math.max(760, Math.min(1260, wrap.clientWidth || 1040));
+  const padL = 62;
+  const padR = 20;
+  const padT = 14;
+  const padB = 46;
+  const plotH = 260;
+  const totalHeight = padT + plotH + padB;
+  const box = { x: padL, y: padT, w: width - padL - padR, h: plotH };
+
+  const { canvas, ctx } = createHiDPICanvas(width, totalHeight);
+  wrap.appendChild(canvas);
+
+  attachCategoryLegend(card, stateNames, true);
+
+  let xStart = 0;
+  let xEnd = Math.max(1, timePoints);
+  let hoverX = null;
+
+  const timePerEpoch = boundaries.length > 0 ? Math.round(boundaries[0] + 0.5) : 0;
+
+  function render() {
+    const f0 = performance.now();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, totalHeight);
+
+    const viewSpan = Math.max(1, xEnd - xStart);
+
+    // Background category bands
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(bgBuffer, xStart, 0, viewSpan, 1, box.x, box.y, box.w, box.h);
+    ctx.restore();
+
+    // Epoch boundaries
+    if (boundaries.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.35)';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      for (let i = 0; i < boundaries.length; i++) {
+        const b = boundaries[i];
+        if (b < xStart || b > xEnd) continue;
+        const px = box.x + ((b - xStart) / viewSpan) * box.w;
+        ctx.moveTo(px, box.y);
+        ctx.lineTo(px, box.y + box.h);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Horizontal zero reference
+    const zeroY = box.y + box.h / 2;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(0,0,0,0.12)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(box.x, zeroY);
+    ctx.lineTo(box.x + box.w, zeroY);
+    ctx.stroke();
+
+    // Clip to plot area for lines
+    ctx.beginPath();
+    ctx.rect(box.x, box.y, box.w, box.h);
+    ctx.clip();
+
+    const iStart = Math.max(0, Math.floor(xStart));
+    const iEnd = Math.min(timePoints - 1, Math.ceil(xEnd));
+
+    for (let d = 0; d < dims; d++) {
+      const style = lineStyles[d % lineStyles.length];
+      const dec = decimateSeriesMinMax(Y, iStart, iEnd, box.w, dims, d);
+      if (dec.length === 0) continue;
+
+      ctx.strokeStyle = style.color;
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash(style.dash);
+      ctx.beginPath();
+      for (let i = 0; i < dec.length; i++) {
+        const px = box.x + ((dec.xs[i] - xStart + 0.5) / viewSpan) * box.w;
+        const py = box.y + box.h * (0.5 - dec.ys[i] / (2 * yLimit));
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Border
+    ctx.strokeStyle = '#9ca3af';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(box.x + 0.5, box.y + 0.5, box.w - 1, box.h - 1);
+
+    // Ticks
+    const xTicks = computeNiceTicks(xStart, xEnd - 1, Math.max(4, Math.floor(box.w / 100)));
+    const yTicks = computeNiceTicks(-yLimit, yLimit, 5);
+
+    ctx.fillStyle = '#4b5563';
+    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (const tx of xTicks) {
+      const px = box.x + ((tx - xStart) / viewSpan) * box.w;
+      if (px >= box.x - 2 && px <= box.x + box.w + 2) {
+        ctx.fillText(formatTick(tx), px, box.y + box.h + 5);
+      }
+    }
+
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const ty of yTicks) {
+      const py = box.y + box.h * (0.5 - ty / (2 * yLimit));
+      if (py >= box.y - 2 && py <= box.y + box.h + 2) {
+        ctx.fillText(formatTick(ty), box.x - 6, py);
+      }
+    }
+
+    // Labels
+    ctx.fillStyle = '#1f2937';
+    ctx.font = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Zeitpunkt (Epochen aneinandergereiht · Scroll zum Zoomen)', box.x + box.w / 2, box.y + box.h + 23);
+
+    ctx.save();
+    ctx.translate(18, box.y + box.h / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('latente Koordinate', 0, 0);
+    ctx.restore();
+
+    // Dimension line legend (top-right inside plot)
+    const legW = 68;
+    const legH = dims * 17 + 10;
+    const legX = box.x + box.w - legW - 8;
+    const legY = box.y + 8;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+    ctx.strokeStyle = '#d1d5db';
+    ctx.fillRect(legX, legY, legW, legH);
+    ctx.strokeRect(legX + 0.5, legY + 0.5, legW - 1, legH - 1);
+
+    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    for (let d = 0; d < dims; d++) {
+      const st = lineStyles[d % lineStyles.length];
+      const iy = legY + 13 + d * 17;
+      ctx.save();
+      ctx.strokeStyle = st.color;
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash(st.dash);
+      ctx.beginPath();
+      ctx.moveTo(legX + 8, iy);
+      ctx.lineTo(legX + 28, iy);
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = '#1f2937';
+      ctx.fillText(`y${d + 1}`, legX + 34, iy);
+    }
+
+    // Crosshair
+    if (hoverX !== null) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(17, 24, 39, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hoverX, box.y);
+      ctx.lineTo(hoverX, box.y + box.h);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const drawMs = performance.now() - f0;
+    perfBadge.textContent = `${timePoints.toLocaleString()} Punkte × ${dims}D · ${drawMs.toFixed(1)} ms`;
+  }
+
+  // Controls
+  const resetBtn = document.createElement('button');
+  resetBtn.className = 'bnp-btn';
+  resetBtn.textContent = 'Reset Zoom';
+  resetBtn.onclick = () => { xStart = 0; xEnd = timePoints; render(); };
+
+  const pngBtn = document.createElement('button');
+  pngBtn.className = 'bnp-btn';
+  pngBtn.textContent = 'PNG';
+  pngBtn.onclick = () => exportCanvasPNG(canvas, 'latent_timeseries.png');
+
+  controls.appendChild(perfBadge);
+  controls.appendChild(resetBtn);
+  controls.appendChild(pngBtn);
+
+  // Pan/zoom + hover
+  let dragging = false;
+  let dragX0 = 0;
+  let dragS0 = 0;
+  let dragE0 = 0;
+
+  canvas.addEventListener('mousedown', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    if (mx >= box.x && mx <= box.x + box.w) {
+      dragging = true;
+      dragX0 = mx;
+      dragS0 = xStart;
+      dragE0 = xEnd;
+      canvas.style.cursor = 'grabbing';
+    }
+  });
+  window.addEventListener('mouseup', () => {
+    if (dragging) { dragging = false; canvas.style.cursor = 'default'; }
+  });
+  canvas.addEventListener('mousemove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+
+    if (dragging) {
+      const span = dragE0 - dragS0;
+      const dx = ((mx - dragX0) / box.w) * span;
+      let ns = dragS0 - dx;
+      let ne = dragE0 - dx;
+      if (ns < 0) { ne -= ns; ns = 0; }
+      if (ne > timePoints) { ns -= (ne - timePoints); ne = timePoints; }
+      xStart = Math.max(0, ns);
+      xEnd = Math.min(timePoints, ne);
+      render();
+      return;
+    }
+
+    if (mx >= box.x && mx <= box.x + box.w && my >= box.y && my <= box.y + box.h) {
+      const tIdx = Math.max(0, Math.min(timePoints - 1, Math.floor(xStart + ((mx - box.x) / box.w) * (xEnd - xStart))));
+      const cat = B[tIdx];
+      const catName = stateNames[cat] || `Kategorie ${cat}`;
+      const lines = [];
+      if (timePerEpoch > 0) lines.push(`Epoche ${Math.floor(tIdx / timePerEpoch)} · t=${tIdx % timePerEpoch}`);
+      lines.push(`Index: ${tIdx} · ${catName}`);
+      for (let d = 0; d < dims; d++) {
+        lines.push(`y${d + 1}: ${Y[tIdx * dims + d].toFixed(4)}`);
+      }
+      hoverX = mx;
+      tooltip.textContent = lines.join('\n');
+      tooltip.style.display = 'block';
+      tooltip.style.left = `${Math.min(width - 190, mx + 12)}px`;
+      tooltip.style.top = `${Math.max(4, my - 12)}px`;
+      render();
+    } else if (hoverX !== null) {
+      hoverX = null;
+      tooltip.style.display = 'none';
+      render();
+    }
+  });
+  canvas.addEventListener('mouseleave', () => {
+    hoverX = null;
+    tooltip.style.display = 'none';
+    render();
+  });
+  canvas.addEventListener('wheel', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    if (mx < box.x || mx > box.x + box.w) return;
+    e.preventDefault();
+    const frac = (mx - box.x) / box.w;
+    const center = xStart + frac * (xEnd - xStart);
+    const factor = e.deltaY < 0 ? 0.78 : 1.28;
+    const newSpan = Math.max(15, Math.min(timePoints, (xEnd - xStart) * factor));
+    xStart = Math.max(0, center - frac * newSpan);
+    xEnd = Math.min(timePoints, xStart + newSpan);
+    if (xEnd - xStart < newSpan) xStart = Math.max(0, xEnd - newSpan);
+    render();
+  }, { passive: false });
+
+  render();
+  return {
+    canvas,
+    render,
+    elapsedMs: performance.now() - t0,
+  };
+}
+
+
+// ---- plot_phase_space.js ----
+/**
+ * Hardware-accelerated native WebGL 3D trajectory plots:
+ *   - `plotPs_` / `plotPhaseSpace`: 3D latent trajectories colored by category
+ *   - `plotMeanTrajectories`: per-category mean 3D trajectories with start markers
+ *   - `rotatingPlot`: interactive 60 FPS auto-rotating 3D phase space with WebM/PNG export
+ *
+ * Performance:
+ * - Single-pass TypedArray packing into GPU Float32Array/Uint8Array VBOs
+ * - One WebGL draw call renders 500,000+ 3D segments at 60 FPS
+ * - Category visibility toggles happen in the vertex shader via uniform mask (zero VBO rebuild)
+ * - True pixel-width thick 3D curves via GPU screen-space quad extrusion (for mean trajectories)
+ * - Automatic Canvas 2D fallback if WebGL is unavailable
+ */
+
+// ============================================================================
+// Pure Data / Geometry Builders (Node-safe & testable without DOM)
+// ============================================================================
+
+/**
+ * Pack 2D (T, 3) or 3D (E, T, 3) trajectories and labels into flat GPU-ready TypedArrays.
+ * Matches Python `plot_ps_`: segment i connects Y[e, t] -> Y[e, t+1] colored by B[e, t+1].
+ */
+function buildTrajectoryBuffers(YInput, BInput, options = {}) {
+  const {
+    stateNames = [],
+    colors = null,
+    maxEpochs = 200,
+    alpha = 0.5,
+  } = options;
+
+  const Yt = normalizeTensor(YInput, 'float32');
+  const Bt = normalizeTensor(BInput, 'int32');
+
+  let nEpochs;
+  let timePoints;
+  let dims;
+  if (Yt.shape.length === 2) {
+    nEpochs = 1;
+    timePoints = Yt.shape[0];
+    dims = Yt.shape[1] || 3;
+  } else {
+    nEpochs = Math.min(Yt.shape[0], maxEpochs);
+    timePoints = Yt.shape[1];
+    dims = Yt.shape[2] || 3;
+  }
+
+  const nCategories = Math.max(stateNames.length, colors ? colors.length : 1);
+  const colorList = colors || categoryColors(nCategories, false);
+  const rgbTable = new Uint8Array(colorList.length * 3);
+  for (let c = 0; c < colorList.length; c++) {
+    const [r, g, b] = parseColorRGB(colorList[c]);
+    rgbTable[c * 3] = r;
+    rgbTable[c * 3 + 1] = g;
+    rgbTable[c * 3 + 2] = b;
+  }
+  const alphaByte = Math.max(1, Math.min(255, Math.round(alpha * 255)));
+
+  const segsPerEpoch = Math.max(0, timePoints - 1);
+  const totalSegments = nEpochs * segsPerEpoch;
+  const totalPoints = nEpochs * timePoints;
+
+  const linePositions = new Float32Array(totalSegments * 6);
+  const lineColors = new Uint8Array(totalSegments * 8);
+  const lineCategories = new Float32Array(totalSegments * 2);
+  const pointPositions = new Float32Array(totalPoints * 3);
+
+  const srcY = Yt.data;
+  const srcB = Bt.data;
+
+  let minX = Infinity, maxX = -Infinity;
+  let minY = Infinity, maxY = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
+
+  let pOut = 0;
+  let lPosOut = 0;
+  let lColOut = 0;
+  let lCatOut = 0;
+
+  for (let e = 0; e < nEpochs; e++) {
+    const yEpochBase = e * timePoints * dims;
+    const bEpochBase = e * timePoints;
+
+    for (let t = 0; t < timePoints; t++) {
+      const yIdx = yEpochBase + t * dims;
+      const x = srcY[yIdx];
+      const y = dims > 1 ? srcY[yIdx + 1] : 0;
+      const z = dims > 2 ? srcY[yIdx + 2] : 0;
+
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+
+      pointPositions[pOut++] = x;
+      pointPositions[pOut++] = y;
+      pointPositions[pOut++] = z;
+
+      if (t > 0) {
+        const prevIdx = yIdx - dims;
+        const px = srcY[prevIdx];
+        const py = dims > 1 ? srcY[prevIdx + 1] : 0;
+        const pz = dims > 2 ? srcY[prevIdx + 2] : 0;
+
+        linePositions[lPosOut++] = px;
+        linePositions[lPosOut++] = py;
+        linePositions[lPosOut++] = pz;
+        linePositions[lPosOut++] = x;
+        linePositions[lPosOut++] = y;
+        linePositions[lPosOut++] = z;
+
+        const rawCat = srcB[bEpochBase + t];
+        const cat = (rawCat >= 0 && rawCat < colorList.length) ? rawCat : 0;
+        const r = rgbTable[cat * 3];
+        const g = rgbTable[cat * 3 + 1];
+        const b = rgbTable[cat * 3 + 2];
+
+        lineColors[lColOut++] = r; lineColors[lColOut++] = g; lineColors[lColOut++] = b; lineColors[lColOut++] = alphaByte;
+        lineColors[lColOut++] = r; lineColors[lColOut++] = g; lineColors[lColOut++] = b; lineColors[lColOut++] = alphaByte;
+
+        lineCategories[lCatOut++] = cat;
+        lineCategories[lCatOut++] = cat;
+      }
+    }
+  }
+
+  if (!Number.isFinite(minX)) {
+    minX = minY = minZ = -1;
+    maxX = maxY = maxZ = 1;
+  }
+
+  return {
+    linePositions,
+    lineColors,
+    lineCategories,
+    pointPositions,
+    totalSegments,
+    totalPoints,
+    nEpochs,
+    timePoints,
+    bounds: { minX, maxX, minY, maxY, minZ, maxZ },
+    colorList,
+  };
+}
+
+/**
+ * Compute mean trajectory per unique category in `categoryPerEpoch`.
+ * Matches Python `plot_mean_trajectories(Y, category_per_epoch, state_names)`.
+ */
+function computeMeanTrajectories(YInput, categoryPerEpochInput) {
+  const Yt = normalizeTensor(YInput, 'float32');
+  const Ct = normalizeTensor(categoryPerEpochInput, 'int32');
+
+  const nEpochs = Yt.shape[0];
+  const timePoints = Yt.shape[1];
+  const dims = Yt.shape[2] || 3;
+  const srcY = Yt.data;
+  const srcC = Ct.data;
+
+  // Gather unique sorted categories
+  const countMap = new Map();
+  for (let e = 0; e < nEpochs; e++) {
+    const c = srcC[e];
+    countMap.set(c, (countMap.get(c) || 0) + 1);
+  }
+  const categories = Array.from(countMap.keys()).sort((a, b) => a - b);
+  const catToIdx = new Map();
+  categories.forEach((c, idx) => catToIdx.set(c, idx));
+
+  const nUnique = categories.length;
+  const sums = new Float64Array(nUnique * timePoints * 3);
+  const counts = new Int32Array(nUnique);
+
+  for (let e = 0; e < nEpochs; e++) {
+    const ci = catToIdx.get(srcC[e]);
+    counts[ci]++;
+    const dstBase = ci * timePoints * 3;
+    const srcBase = e * timePoints * dims;
+    for (let t = 0; t < timePoints; t++) {
+      const sOff = srcBase + t * dims;
+      const dOff = dstBase + t * 3;
+      sums[dOff] += srcY[sOff];
+      sums[dOff + 1] += dims > 1 ? srcY[sOff + 1] : 0;
+      sums[dOff + 2] += dims > 2 ? srcY[sOff + 2] : 0;
+    }
+  }
+
+  const trajectories = new Float32Array(nUnique * timePoints * 3);
+  const labels = new Int32Array(nUnique * timePoints);
+  const startPoints = new Float32Array(nUnique * 3);
+
+  for (let ci = 0; ci < nUnique; ci++) {
+    const inv = 1 / Math.max(1, counts[ci]);
+    const base = ci * timePoints * 3;
+    const cat = categories[ci];
+    for (let t = 0; t < timePoints; t++) {
+      const off = base + t * 3;
+      trajectories[off] = sums[off] * inv;
+      trajectories[off + 1] = sums[off + 1] * inv;
+      trajectories[off + 2] = sums[off + 2] * inv;
+      labels[ci * timePoints + t] = cat;
+    }
+    startPoints[ci * 3] = trajectories[base];
+    startPoints[ci * 3 + 1] = trajectories[base + 1];
+    startPoints[ci * 3 + 2] = trajectories[base + 2];
+  }
+
+  return {
+    categories,
+    counts: Array.from(counts),
+    trajectories,
+    labels,
+    startPoints,
+    timePoints,
+  };
+}
+
+// ============================================================================
+// Minimal 4x4 Matrix Math (Column-Major for WebGL)
+// ============================================================================
+
+function mat4Multiply(a, b) {
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    const b0 = b[c * 4], b1 = b[c * 4 + 1], b2 = b[c * 4 + 2], b3 = b[c * 4 + 3];
+    out[c * 4] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+    out[c * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+    out[c * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+    out[c * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+  }
+  return out;
+}
+
+function mat4Perspective(fovRad, aspect, near, far) {
+  const f = 1 / Math.tan(fovRad / 2);
+  const nf = 1 / (near - far);
+  const m = new Float32Array(16);
+  m[0] = f / aspect;
+  m[5] = f;
+  m[10] = (far + near) * nf;
+  m[11] = -1;
+  m[14] = 2 * far * near * nf;
+  return m;
+}
+
+function mat4LookAt(eye, target, up) {
+  let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+  let zl = Math.hypot(zx, zy, zz) || 1;
+  zx /= zl; zy /= zl; zz /= zl;
+
+  let xx = up[1] * zz - up[2] * zy;
+  let xy = up[2] * zx - up[0] * zz;
+  let xz = up[0] * zy - up[1] * zx;
+  let xl = Math.hypot(xx, xy, xz);
+  if (xl < 1e-6) {
+    xx = 1; xy = 0; xz = 0;
+  } else {
+    xx /= xl; xy /= xl; xz /= xl;
+  }
+
+  const yx = zy * xz - zz * xy;
+  const yy = zz * xx - zx * xz;
+  const yz = zx * xy - zy * xx;
+
+  const m = new Float32Array(16);
+  m[0] = xx; m[1] = yx; m[2] = zx; m[3] = 0;
+  m[4] = xy; m[5] = yy; m[6] = zy; m[7] = 0;
+  m[8] = xz; m[9] = yz; m[10] = zz; m[11] = 0;
+  m[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+  m[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+  m[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+  m[15] = 1;
+  return m;
+}
+
+function projectPoint(mvp, x, y, z, width, height) {
+  const cx = mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12];
+  const cy = mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13];
+  const cz = mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14];
+  const cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15];
+  if (cw <= 1e-5) return null;
+  const invW = 1 / cw;
+  return {
+    sx: (cx * invW * 0.5 + 0.5) * width,
+    sy: (0.5 - cy * invW * 0.5) * height,
+    ndcZ: cz * invW,
+  };
+}
+
+// ============================================================================
+// WebGL Shader Programs
+// ============================================================================
+
+const LINE_VS = `
+  attribute vec3 aPos;
+  attribute vec4 aColor;
+  attribute float aCat;
+  uniform mat4 uMVP;
+  uniform vec3 uMin;
+  uniform vec3 uInvRange;
+  uniform float uVisible[32];
+  uniform float uAlphaScale;
+  varying vec4 vColor;
+  void main() {
+    int idx = int(aCat + 0.5);
+    float vis = (idx >= 0 && idx < 32) ? uVisible[idx] : 1.0;
+    vec3 norm = (aPos - uMin) * uInvRange * 2.0 - 1.0;
+    gl_Position = vis > 0.5 ? (uMVP * vec4(norm, 1.0)) : vec4(2.0, 2.0, 2.0, 1.0);
+    vColor = vec4(aColor.rgb, aColor.a * uAlphaScale * vis);
+  }
+`;
+
+const LINE_FS = `
+  precision mediump float;
+  varying vec4 vColor;
+  void main() {
+    if (vColor.a <= 0.001) discard;
+    gl_FragColor = vColor;
+  }
+`;
+
+// Screen-space extruded thick ribbon shader (true linewidth > 1px on all GPUs)
+const RIBBON_VS = `
+  attribute vec3 aPos;
+  attribute vec3 aOther;
+  attribute float aSide;
+  attribute vec4 aColor;
+  attribute float aCat;
+  uniform mat4 uMVP;
+  uniform vec3 uMin;
+  uniform vec3 uInvRange;
+  uniform vec2 uResolution;
+  uniform float uHalfWidth;
+  uniform float uVisible[32];
+  uniform float uAlphaScale;
+  varying vec4 vColor;
+  void main() {
+    int idx = int(aCat + 0.5);
+    float vis = (idx >= 0 && idx < 32) ? uVisible[idx] : 1.0;
+    if (vis < 0.5) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      vColor = vec4(0.0);
+      return;
+    }
+    vec3 n0 = (aPos - uMin) * uInvRange * 2.0 - 1.0;
+    vec3 n1 = (aOther - uMin) * uInvRange * 2.0 - 1.0;
+    vec4 c0 = uMVP * vec4(n0, 1.0);
+    vec4 c1 = uMVP * vec4(n1, 1.0);
+    vec2 ndc0 = c0.xy / c0.w;
+    vec2 ndc1 = c1.xy / c1.w;
+    vec2 dir = (ndc1 - ndc0) * uResolution;
+    float len = length(dir);
+    vec2 perp = len > 1e-4 ? vec2(-dir.y, dir.x) / len : vec2(0.0, 1.0);
+    vec2 offset = perp * (aSide * uHalfWidth * 2.0 / uResolution) * c0.w;
+    gl_Position = vec4(c0.xy + offset, c0.z, c0.w);
+    vColor = vec4(aColor.rgb, aColor.a * uAlphaScale);
+  }
+`;
+
+const POINT_VS = `
+  attribute vec3 aPos;
+  uniform mat4 uMVP;
+  uniform vec3 uMin;
+  uniform vec3 uInvRange;
+  uniform float uPointSize;
+  void main() {
+    vec3 norm = (aPos - uMin) * uInvRange * 2.0 - 1.0;
+    gl_Position = uMVP * vec4(norm, 1.0);
+    gl_PointSize = uPointSize;
+  }
+`;
+
+const POINT_FS = `
+  precision mediump float;
+  uniform vec4 uPointColor;
+  void main() {
+    vec2 d = gl_PointCoord - vec2(0.5);
+    if (dot(d, d) > 0.25) discard;
+    gl_FragColor = uPointColor;
+  }
+`;
+
+function compileShader(gl, type, source) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, source);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const info = gl.getShaderInfoLog(sh);
+    gl.deleteShader(sh);
+    throw new Error(`WebGL shader error: ${info}`);
+  }
+  return sh;
+}
+
+function createProgram(gl, vsSrc, fsSrc) {
+  const prog = gl.createProgram();
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const info = gl.getProgramInfoLog(prog);
+    throw new Error(`WebGL link error: ${info}`);
+  }
+  return prog;
+}
+
+function expandSegmentsToRibbons(linePositions, lineColors, lineCategories, totalSegments) {
+  const vertsPerSeg = 6;
+  const pos = new Float32Array(totalSegments * vertsPerSeg * 3);
+  const other = new Float32Array(totalSegments * vertsPerSeg * 3);
+  const side = new Float32Array(totalSegments * vertsPerSeg);
+  const col = new Uint8Array(totalSegments * vertsPerSeg * 4);
+  const cat = new Float32Array(totalSegments * vertsPerSeg);
+
+  for (let s = 0; s < totalSegments; s++) {
+    const pBase = s * 6;
+    const x0 = linePositions[pBase], y0 = linePositions[pBase + 1], z0 = linePositions[pBase + 2];
+    const x1 = linePositions[pBase + 3], y1 = linePositions[pBase + 4], z1 = linePositions[pBase + 5];
+
+    const cBase = s * 8;
+    const r = lineColors[cBase], g = lineColors[cBase + 1], b = lineColors[cBase + 2], a = lineColors[cBase + 3];
+    const catVal = lineCategories[s * 2];
+
+    const vBase = s * 6;
+    // Two triangles: (p0,-1), (p0,+1), (p1,+1) and (p0,-1), (p1,+1), (p1,-1)
+    // Note: at p1, direction is reversed so +side at p1 corresponds to -side of (p1->p0)
+    const spec = [
+      [x0, y0, z0, x1, y1, z1, -1],
+      [x0, y0, z0, x1, y1, z1, 1],
+      [x1, y1, z1, x0, y0, z0, -1],
+      [x0, y0, z0, x1, y1, z1, -1],
+      [x1, y1, z1, x0, y0, z0, -1],
+      [x1, y1, z1, x0, y0, z0, 1],
+    ];
+    for (let k = 0; k < 6; k++) {
+      const vi = vBase + k;
+      const sp = spec[k];
+      pos[vi * 3] = sp[0]; pos[vi * 3 + 1] = sp[1]; pos[vi * 3 + 2] = sp[2];
+      other[vi * 3] = sp[3]; other[vi * 3 + 1] = sp[4]; other[vi * 3 + 2] = sp[5];
+      side[vi] = sp[6];
+      col[vi * 4] = r; col[vi * 4 + 1] = g; col[vi * 4 + 2] = b; col[vi * 4 + 3] = a;
+      cat[vi] = catVal;
+    }
+  }
+  return { pos, other, side, col, cat, vertexCount: totalSegments * vertsPerSeg };
+}
+
+// ============================================================================
+// Interactive 3D Phase Space Renderer
+// ============================================================================
+
+/**
+ * Interactive WebGL 3D phase space plot (`plot_phase_space` / `plot_ps_`).
+ */
+function plotPhaseSpace(container, params) {
+  const {
+    Y,
+    B,
+    stateNames = [],
+    showPoints: initialShowPoints = false,
+    legend = true,
+    legendLabels = null,
+    colors = null,
+    maxEpochs = 200,
+    linewidth = 0.8,
+    alpha = 0.55,
+    title = '3D-Phasenraum (Latente Trajektorien)',
+    elev: initialElev = 28,
+    azim: initialAzim = -58,
+    autoRotate: initialAutoRotate = false,
+    rotateSpeed = 0.45,
+    markers = null, // optional [{ x, y, z, color, category }] for mean trajectory start points
+    width: explicitWidth,
+    height: explicitHeight,
+  } = params;
+
+  const t0 = performance.now();
+  const geom = buildTrajectoryBuffers(Y, B, { stateNames, colors, maxEpochs, alpha });
+  const prepMs = performance.now() - t0;
+
+  const { minX, maxX, minY, maxY, minZ, maxZ } = geom.bounds;
+  const rx = (maxX - minX) || 1;
+  const ry = (maxY - minY) || 1;
+  const rz = (maxZ - minZ) || 1;
+  // Add small padding to bounding box so trajectories don't clip the cube edges
+  const pad = 0.04;
+  const bMin = [minX - rx * pad, minY - ry * pad, minZ - rz * pad];
+  const bMax = [maxX + rx * pad, maxY + ry * pad, maxZ + rz * pad];
+  const invRange = [1 / (bMax[0] - bMin[0]), 1 / (bMax[1] - bMin[1]), 1 / (bMax[2] - bMin[2])];
+
+  const { card, controls, perfBadge } = createCard(container, title);
+  const wrap = document.createElement('div');
+  wrap.className = 'bnp-canvas-wrap';
+  card.appendChild(wrap);
+
+  const width = explicitWidth || Math.max(520, Math.min(920, wrap.clientWidth || 720));
+  const height = explicitHeight || Math.round(Math.min(640, width * 0.78));
+  const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) ? Math.min(window.devicePixelRatio, 2) : 1;
+
+  wrap.style.height = `${height}px`;
+
+  // Bottom canvas: WebGL
+  const glCanvas = document.createElement('canvas');
+  glCanvas.width = Math.round(width * dpr);
+  glCanvas.height = Math.round(height * dpr);
+  glCanvas.style.cssText = `position:absolute;left:0;top:0;width:${width}px;height:${height}px;display:block;`;
+  wrap.appendChild(glCanvas);
+
+  // Top canvas: HiDPI 2D overlay (bounding box, ticks, axis labels, start markers)
+  const overlayCanvas = document.createElement('canvas');
+  overlayCanvas.width = Math.round(width * dpr);
+  overlayCanvas.height = Math.round(height * dpr);
+  overlayCanvas.style.cssText = `position:absolute;left:0;top:0;width:${width}px;height:${height}px;display:block;cursor:grab;`;
+  wrap.appendChild(overlayCanvas);
+  const octx = overlayCanvas.getContext('2d');
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // Try WebGL initialization
+  const gl = glCanvas.getContext('webgl', {
+    antialias: true,
+    alpha: false,
+    preserveDrawingBuffer: true,
+    powerPreference: 'high-performance',
+  });
+
+  const useRibbons = linewidth > 1.2 && geom.totalSegments > 0 && geom.totalSegments <= 30000;
+  let glState = null;
+
+  if (gl) {
+    gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+    gl.clearColor(1, 1, 1, 1);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    const lineProg = createProgram(gl, useRibbons ? RIBBON_VS : LINE_VS, LINE_FS);
+    const pointProg = createProgram(gl, POINT_VS, POINT_FS);
+
+    let lineBuffers;
+    if (useRibbons) {
+      const rib = expandSegmentsToRibbons(
+        geom.linePositions, geom.lineColors, geom.lineCategories, geom.totalSegments
+      );
+      const posBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, rib.pos, gl.STATIC_DRAW);
+
+      const otherBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, otherBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, rib.other, gl.STATIC_DRAW);
+
+      const sideBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, sideBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, rib.side, gl.STATIC_DRAW);
+
+      const colBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, rib.col, gl.STATIC_DRAW);
+
+      const catBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, catBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, rib.cat, gl.STATIC_DRAW);
+
+      lineBuffers = { posBuf, otherBuf, sideBuf, colBuf, catBuf, count: rib.vertexCount };
+    } else {
+      const posBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, geom.linePositions, gl.STATIC_DRAW);
+
+      const colBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, geom.lineColors, gl.STATIC_DRAW);
+
+      const catBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, catBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, geom.lineCategories, gl.STATIC_DRAW);
+
+      lineBuffers = { posBuf, colBuf, catBuf, count: geom.totalSegments * 2 };
+    }
+
+    const ptBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, ptBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, geom.pointPositions, gl.STATIC_DRAW);
+
+    glState = {
+      lineProg,
+      pointProg,
+      lineBuffers,
+      ptBuf,
+      loc: {
+        aPos: gl.getAttribLocation(lineProg, 'aPos'),
+        aOther: useRibbons ? gl.getAttribLocation(lineProg, 'aOther') : -1,
+        aSide: useRibbons ? gl.getAttribLocation(lineProg, 'aSide') : -1,
+        aColor: gl.getAttribLocation(lineProg, 'aColor'),
+        aCat: gl.getAttribLocation(lineProg, 'aCat'),
+        uMVP: gl.getUniformLocation(lineProg, 'uMVP'),
+        uMin: gl.getUniformLocation(lineProg, 'uMin'),
+        uInvRange: gl.getUniformLocation(lineProg, 'uInvRange'),
+        uVisible: gl.getUniformLocation(lineProg, 'uVisible'),
+        uAlphaScale: gl.getUniformLocation(lineProg, 'uAlphaScale'),
+        uResolution: useRibbons ? gl.getUniformLocation(lineProg, 'uResolution') : null,
+        uHalfWidth: useRibbons ? gl.getUniformLocation(lineProg, 'uHalfWidth') : null,
+        ptPos: gl.getAttribLocation(pointProg, 'aPos'),
+        ptMVP: gl.getUniformLocation(pointProg, 'uMVP'),
+        ptMin: gl.getUniformLocation(pointProg, 'uMin'),
+        ptInvRange: gl.getUniformLocation(pointProg, 'uInvRange'),
+        ptSize: gl.getUniformLocation(pointProg, 'uPointSize'),
+        ptColor: gl.getUniformLocation(pointProg, 'uPointColor'),
+      },
+    };
+  }
+
+  // Camera & interactive state
+  const DEFAULT_DISTANCE = 5.1;
+  let azim = initialAzim;
+  let elev = initialElev;
+  let distance = DEFAULT_DISTANCE;
+  let panX = 0;
+  let panY = 0;
+  let showPoints = initialShowPoints;
+  let autoRotate = initialAutoRotate;
+  let alphaScale = 1.0;
+  const visibleMask = new Float32Array(32).fill(1.0);
+
+  const hintEl = document.createElement('div');
+  hintEl.style.cssText = 'font-size:11px;color:#6b7280;margin-top:4px;text-align:center;font-variant-numeric:tabular-nums;';
+  card.appendChild(hintEl);
+
+  const cubeCorners = [
+    [-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+    [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1],
+  ];
+  const cubeEdges = [
+    [0, 1], [1, 2], [2, 3], [3, 0],
+    [4, 5], [5, 6], [6, 7], [7, 4],
+    [0, 4], [1, 5], [2, 6], [3, 7],
+  ];
+  const xTicks = computeNiceTicks(bMin[0], bMax[0], 4);
+  const yTicks = computeNiceTicks(bMin[1], bMax[1], 4);
+  const zTicks = computeNiceTicks(bMin[2], bMax[2], 4);
+
+  function computeMVP() {
+    const azRad = (azim * Math.PI) / 180;
+    const elRad = (Math.max(-89, Math.min(89, elev)) * Math.PI) / 180;
+    const cosEl = Math.cos(elRad);
+    // Z-up coordinate system matching matplotlib mplot3d!
+    const eye = [
+      distance * cosEl * Math.cos(azRad) + panX,
+      distance * cosEl * Math.sin(azRad) + panY,
+      distance * Math.sin(elRad),
+    ];
+    const target = [panX, panY, 0];
+    const view = mat4LookAt(eye, target, [0, 0, 1]);
+    const proj = mat4Perspective((38 * Math.PI) / 180, width / height, 0.05, 100);
+    return mat4Multiply(proj, view);
+  }
+
+  function render2DFallback(mvp) {
+    octx.fillStyle = '#ffffff';
+    octx.fillRect(0, 0, width, height);
+    const pos = geom.linePositions;
+    const col = geom.lineColors;
+    const cat = geom.lineCategories;
+    octx.lineWidth = Math.max(0.8, linewidth);
+    for (let s = 0; s < geom.totalSegments; s++) {
+      const cIdx = cat[s * 2] | 0;
+      if (cIdx < 32 && visibleMask[cIdx] < 0.5) continue;
+      const p0 = s * 6;
+      const n0x = (pos[p0] - bMin[0]) * invRange[0] * 2 - 1;
+      const n0y = (pos[p0 + 1] - bMin[1]) * invRange[1] * 2 - 1;
+      const n0z = (pos[p0 + 2] - bMin[2]) * invRange[2] * 2 - 1;
+      const n1x = (pos[p0 + 3] - bMin[0]) * invRange[0] * 2 - 1;
+      const n1y = (pos[p0 + 4] - bMin[1]) * invRange[1] * 2 - 1;
+      const n1z = (pos[p0 + 5] - bMin[2]) * invRange[2] * 2 - 1;
+      const a = projectPoint(mvp, n0x, n0y, n0z, width, height);
+      const b = projectPoint(mvp, n1x, n1y, n1z, width, height);
+      if (!a || !b) continue;
+      const cb = s * 8;
+      octx.strokeStyle = `rgba(${col[cb]},${col[cb + 1]},${col[cb + 2]},${(col[cb + 3] / 255) * alphaScale})`;
+      octx.beginPath();
+      octx.moveTo(a.sx, a.sy);
+      octx.lineTo(b.sx, b.sy);
+      octx.stroke();
+    }
+  }
+
+  function renderOverlay(mvp) {
+    if (gl) {
+      octx.clearRect(0, 0, width, height);
+    }
+
+    // Project 8 corners of the unit cube [-1, 1]^3
+    const projCorners = cubeCorners.map((c) => projectPoint(mvp, c[0], c[1], c[2], width, height));
+
+    // Wireframe cube
+    octx.save();
+    octx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+    octx.lineWidth = 1;
+    octx.beginPath();
+    for (const [i, j] of cubeEdges) {
+      const a = projCorners[i];
+      const b = projCorners[j];
+      if (!a || !b) continue;
+      octx.moveTo(a.sx, a.sy);
+      octx.lineTo(b.sx, b.sy);
+    }
+    octx.stroke();
+
+    // Axis labels (y1, y2, y3) positioned cleanly outside numeric ticks
+    const axisSpecs = [
+      { label: 'y₁', a: [0, -1.28, -1.16] },
+      { label: 'y₂', a: [-1.28, 0, -1.16] },
+      { label: 'y₃', a: [-1.24, -1.24, 0] },
+    ];
+    octx.font = '600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    octx.fillStyle = '#111827';
+    octx.textAlign = 'center';
+    octx.textBaseline = 'middle';
+    for (const ax of axisSpecs) {
+      const p = projectPoint(mvp, ax.a[0], ax.a[1], ax.a[2], width, height);
+      if (p) octx.fillText(ax.label, p.sx, p.sy);
+    }
+
+    // Numeric ticks along edges of the bounding box
+    octx.font = '10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    octx.fillStyle = '#6b7280';
+    for (const t of xTicks) {
+      const nx = (t - bMin[0]) * invRange[0] * 2 - 1;
+      if (nx < -1 || nx > 1) continue;
+      const p = projectPoint(mvp, nx, -1.07, -1.05, width, height);
+      if (p) octx.fillText(formatTick(t), p.sx, p.sy);
+    }
+    for (const t of yTicks) {
+      const ny = (t - bMin[1]) * invRange[1] * 2 - 1;
+      if (ny < -1 || ny > 1) continue;
+      const p = projectPoint(mvp, -1.07, ny, -1.05, width, height);
+      if (p) octx.fillText(formatTick(t), p.sx, p.sy);
+    }
+    for (const t of zTicks) {
+      const nz = (t - bMin[2]) * invRange[2] * 2 - 1;
+      if (nz < -1 || nz > 1) continue;
+      const p = projectPoint(mvp, -1.07, -1.07, nz, width, height);
+      if (p) octx.fillText(formatTick(t), p.sx, p.sy);
+    }
+
+    // Optional start markers (for plotMeanTrajectories)
+    if (markers && markers.length > 0) {
+      for (const mk of markers) {
+        if (mk.category != null && mk.category < 32 && visibleMask[mk.category] < 0.5) continue;
+        const nx = (mk.x - bMin[0]) * invRange[0] * 2 - 1;
+        const ny = (mk.y - bMin[1]) * invRange[1] * 2 - 1;
+        const nz = (mk.z - bMin[2]) * invRange[2] * 2 - 1;
+        const p = projectPoint(mvp, nx, ny, nz, width, height);
+        if (!p) continue;
+        octx.beginPath();
+        octx.arc(p.sx, p.sy, 5.5, 0, Math.PI * 2);
+        octx.fillStyle = mk.color;
+        octx.fill();
+        octx.lineWidth = 1.6;
+        octx.strokeStyle = '#ffffff';
+        octx.stroke();
+      }
+    }
+
+    octx.restore();
+    hintEl.textContent = `Ziehen: Drehen · Scroll: Zoom · Shift+Ziehen: Verschieben · Azim ${azim.toFixed(0)}° Elev ${elev.toFixed(0)}°`;
+  }
+
+  let lastFrameMs = 0;
+  function render() {
+    const f0 = performance.now();
+    const mvp = computeMVP();
+
+    if (gl && glState) {
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      const { lineProg, pointProg, lineBuffers, ptBuf, loc } = glState;
+
+      if (lineBuffers.count > 0) {
+        gl.useProgram(lineProg);
+        gl.uniformMatrix4fv(loc.uMVP, false, mvp);
+        gl.uniform3fv(loc.uMin, bMin);
+        gl.uniform3fv(loc.uInvRange, invRange);
+        gl.uniform1fv(loc.uVisible, visibleMask);
+        gl.uniform1f(loc.uAlphaScale, alphaScale);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, lineBuffers.posBuf);
+        gl.enableVertexAttribArray(loc.aPos);
+        gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, lineBuffers.colBuf);
+        gl.enableVertexAttribArray(loc.aColor);
+        gl.vertexAttribPointer(loc.aColor, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, lineBuffers.catBuf);
+        gl.enableVertexAttribArray(loc.aCat);
+        gl.vertexAttribPointer(loc.aCat, 1, gl.FLOAT, false, 0, 0);
+
+        if (useRibbons) {
+          gl.uniform2f(loc.uResolution, glCanvas.width, glCanvas.height);
+          gl.uniform1f(loc.uHalfWidth, (linewidth * dpr) * 0.5);
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, lineBuffers.otherBuf);
+          gl.enableVertexAttribArray(loc.aOther);
+          gl.vertexAttribPointer(loc.aOther, 3, gl.FLOAT, false, 0, 0);
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, lineBuffers.sideBuf);
+          gl.enableVertexAttribArray(loc.aSide);
+          gl.vertexAttribPointer(loc.aSide, 1, gl.FLOAT, false, 0, 0);
+
+          gl.drawArrays(gl.TRIANGLES, 0, lineBuffers.count);
+        } else {
+          gl.drawArrays(gl.LINES, 0, lineBuffers.count);
+        }
+      }
+
+      if (showPoints && geom.totalPoints > 0) {
+        gl.useProgram(pointProg);
+        gl.uniformMatrix4fv(loc.ptMVP, false, mvp);
+        gl.uniform3fv(loc.ptMin, bMin);
+        gl.uniform3fv(loc.ptInvRange, invRange);
+        gl.uniform1f(loc.ptSize, 2.5 * dpr);
+        gl.uniform4f(loc.ptColor, 0.08, 0.08, 0.08, 0.75);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, ptBuf);
+        gl.enableVertexAttribArray(loc.ptPos);
+        gl.vertexAttribPointer(loc.ptPos, 3, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.POINTS, 0, geom.totalPoints);
+      }
+    } else {
+      render2DFallback(mvp);
+    }
+
+    renderOverlay(mvp);
+    lastFrameMs = performance.now() - f0;
+    const mode = gl ? 'WebGL' : 'Canvas2D';
+    perfBadge.textContent = `${mode} · ${geom.totalSegments.toLocaleString()} Segmente · ${lastFrameMs.toFixed(1)} ms`;
+  }
+
+  function compositeToCanvas() {
+    const out = document.createElement('canvas');
+    out.width = glCanvas.width;
+    out.height = glCanvas.height;
+    const c = out.getContext('2d');
+    if (gl) {
+      render();
+      c.drawImage(glCanvas, 0, 0);
+    }
+    c.drawImage(overlayCanvas, 0, 0);
+    return out;
+  }
+
+  // Interactive Controls
+  const ptsBtn = document.createElement('button');
+  ptsBtn.className = `bnp-btn${showPoints ? ' active' : ''}`;
+  ptsBtn.textContent = 'Punkte';
+  ptsBtn.onclick = () => {
+    showPoints = !showPoints;
+    ptsBtn.classList.toggle('active', showPoints);
+    render();
+  };
+
+  const rotBtn = document.createElement('button');
+  rotBtn.className = `bnp-btn${autoRotate ? ' active' : ''}`;
+  rotBtn.textContent = autoRotate ? 'Pause' : 'Rotieren';
+  let rafId = null;
+
+  function stepRotation() {
+    if (!autoRotate) { rafId = null; return; }
+    azim = (azim + rotateSpeed) % 360;
+    render();
+    rafId = requestAnimationFrame(stepRotation);
+  }
+  function setAutoRotate(val) {
+    autoRotate = val;
+    rotBtn.classList.toggle('active', autoRotate);
+    rotBtn.textContent = autoRotate ? 'Pause' : 'Rotieren';
+    if (autoRotate && rafId === null) rafId = requestAnimationFrame(stepRotation);
+  }
+  rotBtn.onclick = () => setAutoRotate(!autoRotate);
+
+  const alphaLabel = document.createElement('label');
+  alphaLabel.className = 'bnp-slider-label';
+  alphaLabel.textContent = 'α';
+  const alphaInput = document.createElement('input');
+  alphaInput.type = 'range';
+  alphaInput.min = '0.15';
+  alphaInput.max = '1.8';
+  alphaInput.step = '0.05';
+  alphaInput.value = '1';
+  alphaInput.style.width = '64px';
+  alphaInput.oninput = () => {
+    alphaScale = parseFloat(alphaInput.value);
+    render();
+  };
+  alphaLabel.appendChild(alphaInput);
+
+  const resetBtn = document.createElement('button');
+  resetBtn.className = 'bnp-btn';
+  resetBtn.textContent = 'Reset';
+  resetBtn.onclick = () => {
+    azim = initialAzim;
+    elev = initialElev;
+    distance = DEFAULT_DISTANCE;
+    panX = 0;
+    panY = 0;
+    render();
+  };
+
+  const pngBtn = document.createElement('button');
+  pngBtn.className = 'bnp-btn';
+  pngBtn.textContent = 'PNG';
+  pngBtn.onclick = () => exportCanvasPNG(compositeToCanvas, 'phase_space_3d.png');
+
+  controls.appendChild(perfBadge);
+  controls.appendChild(alphaLabel);
+  controls.appendChild(ptsBtn);
+  controls.appendChild(rotBtn);
+  controls.appendChild(resetBtn);
+  controls.appendChild(pngBtn);
+
+  // Interactive clickable legend (toggles categories in shader in 0.01 ms!)
+  if (legend && (legendLabels || stateNames.length > 0)) {
+    const leg = document.createElement('div');
+    leg.className = 'bnp-legend';
+    const items = legendLabels
+      ? legendLabels
+      : stateNames.map((name, idx) => ({ label: name, category: idx, color: geom.colorList[idx] }));
+    for (const item of items) {
+      const span = document.createElement('span');
+      span.className = 'bnp-legend-item clickable';
+      span.title = 'Klicken zum Ein-/Ausblenden';
+      const sw = document.createElement('span');
+      sw.className = 'bnp-line-swatch';
+      sw.style.background = item.color;
+      span.appendChild(sw);
+      span.appendChild(document.createTextNode(item.label));
+      span.onclick = () => {
+        const c = item.category;
+        if (c < 32) {
+          visibleMask[c] = visibleMask[c] > 0.5 ? 0.0 : 1.0;
+          span.classList.toggle('muted', visibleMask[c] < 0.5);
+          render();
+        }
+      };
+      leg.appendChild(span);
+    }
+    card.appendChild(leg);
+  }
+
+  // Mouse Orbit / Pan / Zoom interactions
+  let dragMode = null; // 'orbit' | 'pan'
+  let lastX = 0;
+  let lastY = 0;
+
+  overlayCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  overlayCanvas.addEventListener('mousedown', (e) => {
+    dragMode = (e.shiftKey || e.button === 2) ? 'pan' : 'orbit';
+    lastX = e.clientX;
+    lastY = e.clientY;
+    overlayCanvas.style.cursor = 'grabbing';
+  });
+  window.addEventListener('mouseup', () => {
+    if (dragMode) {
+      dragMode = null;
+      overlayCanvas.style.cursor = 'grab';
+    }
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!dragMode) return;
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    if (dragMode === 'orbit') {
+      azim -= dx * 0.45;
+      elev = Math.max(-88, Math.min(88, elev + dy * 0.45));
+    } else {
+      const scale = distance * 0.0022;
+      panX -= dx * scale;
+      panY += dy * scale;
+    }
+    render();
+  });
+  overlayCanvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 0.9 : 1.11;
+    distance = Math.max(1.3, Math.min(18, distance * factor));
+    render();
+  }, { passive: false });
+  overlayCanvas.addEventListener('dblclick', () => {
+    azim = initialAzim;
+    elev = initialElev;
+    distance = DEFAULT_DISTANCE;
+    panX = 0;
+    panY = 0;
+    render();
+  });
+
+  render();
+  if (autoRotate) rafId = requestAnimationFrame(stepRotation);
+
+  return {
+    glCanvas,
+    overlayCanvas,
+    render,
+    setView(newElev, newAzim) {
+      elev = newElev;
+      azim = newAzim;
+      render();
+    },
+    setAutoRotate,
+    compositeToCanvas,
+    destroy() {
+      autoRotate = false;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    },
+    prepMs,
+    elapsedMs: performance.now() - t0,
+  };
+}
+
+/**
+ * Alias matching Python `plot_ps_` for drop-in symmetry.
+ */
+function plotPs_(container, params) {
+  return plotPhaseSpace(container, params);
+}
+
+/**
+ * Plot mean latent 3D trajectory per image category, with start-point markers.
+ * Matches Python `plot_mean_trajectories(Y, category_per_epoch, state_names, title=None)`.
+ */
+function plotMeanTrajectories(container, params) {
+  const {
+    Y,
+    categoryPerEpoch,
+    stateNames = [],
+    title = 'Mittlere Trajektorie pro Kategorie',
+    linewidth = 2.6,
+    alpha = 0.95,
+    elev = 28,
+    azim = -58,
+    width,
+    height,
+  } = params;
+
+  const mean = computeMeanTrajectories(Y, categoryPerEpoch);
+  const colors = categoryColors(Math.max(stateNames.length, (mean.categories[mean.categories.length - 1] || 0) + 1), false);
+
+  const markers = mean.categories.map((cat, idx) => ({
+    x: mean.startPoints[idx * 3],
+    y: mean.startPoints[idx * 3 + 1],
+    z: mean.startPoints[idx * 3 + 2],
+    color: colors[cat % colors.length],
+    category: cat,
+  }));
+
+  const legendLabels = mean.categories.map((cat, idx) => ({
+    label: `${stateNames[cat] || `Kategorie ${cat}`} (n=${mean.counts[idx]})`,
+    category: cat,
+    color: colors[cat % colors.length],
+  }));
+
+  return plotPhaseSpace(container, {
+    Y: { data: mean.trajectories, shape: [mean.categories.length, mean.timePoints, 3] },
+    B: { data: mean.labels, shape: [mean.categories.length, mean.timePoints] },
+    stateNames,
+    colors,
+    legend: true,
+    legendLabels,
+    markers,
+    maxEpochs: mean.categories.length,
+    linewidth,
+    alpha,
+    elev,
+    azim,
+    title,
+    width,
+    height,
+  });
+}
+
+/**
+ * Interactive 60 FPS auto-rotating 3D phase space plot (`rotating_plot`).
+ * Replaces slow Pillow GIF frame-by-frame rendering with real-time WebGL rotation
+ * plus optional WebM recording button in the browser.
+ */
+function rotatingPlot(container, params) {
+  const handle = plotPhaseSpace(container, {
+    ...params,
+    autoRotate: true,
+    rotateSpeed: params.rotateSpeed ?? 0.65,
+    title: params.title || '3D-Phasenraum (Rotation)',
+  });
+
+  // Add WebM recording button if MediaRecorder is supported
+  if (typeof MediaRecorder !== 'undefined' && handle.glCanvas.captureStream) {
+    const controls = handle.glCanvas.closest('.bnp-card')?.querySelector('.bnp-controls');
+    if (controls) {
+      const recBtn = document.createElement('button');
+      recBtn.className = 'bnp-btn';
+      recBtn.textContent = 'WebM aufnehmen';
+      let recorder = null;
+      let chunks = [];
+
+      recBtn.onclick = () => {
+        if (recorder && recorder.state === 'recording') {
+          recorder.stop();
+          return;
+        }
+        const stream = handle.glCanvas.captureStream(30);
+        chunks = [];
+        recorder = new MediaRecorder(stream, { mimeType: 'video/webm' });
+        recorder.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
+        recorder.onstop = () => {
+          const blob = new Blob(chunks, { type: 'video/webm' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = (params.filename || 'rotation').replace(/\.(gif|webm)$/i, '') + '.webm';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+          recBtn.classList.remove('active');
+          recBtn.textContent = 'WebM aufnehmen';
+        };
+        recorder.start();
+        recBtn.classList.add('active');
+        recBtn.textContent = 'Stopp';
+      };
+      controls.appendChild(recBtn);
+    }
+  }
+
+  return handle;
+}
+
+
+// ---- plot_recurrence.js ----
+/**
+ * Fast recurrence analysis & interactive Canvas 2D renderer:
+ *   - `selectRecurrencePoints`: deterministic stratified sampling per category
+ *   - `computeRecurrence`: unrolled 3D squared-distance loop + O(M) Quickselect quantile
+ *     + single-pass symmetric category summary matrix (no temporary N×N boolean masks)
+ *   - `plotRecurrence`: ImageData Uint32Array recurrence matrix + category/label strips +
+ *     Viridis category summary heatmap + interactive recurrence-rate slider
+ */
+
+/**
+ * Select a category-sorted subsample of latent states (matching Python `select_recurrence_points`).
+ */
+function selectRecurrencePoints(YInput, BInput, categoryPerEpochInput, options = {}) {
+  const {
+    epochsPerCategory = 10,
+    timeStep = 4,
+    seed = 0,
+  } = options;
+
+  const Yt = normalizeTensor(YInput, 'float32');
+  const Bt = normalizeTensor(BInput, 'int32');
+  const Ct = normalizeTensor(categoryPerEpochInput, 'int32');
+
+  const totalEpochs = Yt.shape[0];
+  const timePerEpoch = Yt.shape[1];
+  const dims = Yt.shape[2] || 3;
+  const rng = createSeededRng(seed);
+
+  // Group epoch indices by sorted unique category
+  const byCategory = new Map();
+  for (let e = 0; e < totalEpochs; e++) {
+    const c = Ct.data[e];
+    let list = byCategory.get(c);
+    if (!list) {
+      list = [];
+      byCategory.set(c, list);
+    }
+    list.push(e);
+  }
+  const uniqueCats = Array.from(byCategory.keys()).sort((a, b) => a - b);
+
+  const selectedEpochs = [];
+  for (const cat of uniqueCats) {
+    const list = byCategory.get(cat).slice();
+    const take = Math.min(epochsPerCategory, list.length);
+    // Partial Fisher-Yates shuffle (O(take))
+    for (let i = 0; i < take; i++) {
+      const j = i + Math.floor(rng() * (list.length - i));
+      const tmp = list[i];
+      list[i] = list[j];
+      list[j] = tmp;
+    }
+    const chosen = list.slice(0, take).sort((a, b) => a - b);
+    for (let i = 0; i < chosen.length; i++) selectedEpochs.push(chosen[i]);
+  }
+
+  const nSelected = selectedEpochs.length;
+  const pointsPerEpoch = Math.ceil(timePerEpoch / timeStep);
+  const numberOfPoints = nSelected * pointsPerEpoch;
+
+  const points = new Float32Array(numberOfPoints * dims);
+  const pointLabels = new Int32Array(numberOfPoints);
+  const pointCategories = new Int32Array(numberOfPoints);
+  const pointEpochs = new Int32Array(numberOfPoints);
+
+  const srcY = Yt.data;
+  const srcB = Bt.data;
+
+  let pIdx = 0;
+  for (let ei = 0; ei < nSelected; ei++) {
+    const ep = selectedEpochs[ei];
+    const cat = Ct.data[ep];
+    const yBase = ep * timePerEpoch * dims;
+    const bBase = ep * timePerEpoch;
+    for (let t = 0; t < timePerEpoch; t += timeStep) {
+      const sOff = yBase + t * dims;
+      const dOff = pIdx * dims;
+      for (let d = 0; d < dims; d++) {
+        points[dOff + d] = srcY[sOff + d];
+      }
+      pointLabels[pIdx] = srcB[bBase + t];
+      pointCategories[pIdx] = cat;
+      pointEpochs[pIdx] = ei;
+      pIdx++;
+    }
+  }
+
+  const epochBoundaries = new Float32Array(Math.max(0, nSelected - 1));
+  for (let e = 1; e < nSelected; e++) {
+    epochBoundaries[e - 1] = e * pointsPerEpoch - 0.5;
+  }
+
+  return {
+    points,
+    dims,
+    numberOfPoints,
+    pointLabels,
+    pointCategories,
+    pointEpochs,
+    epochBoundaries,
+  };
+}
+
+/**
+ * Compute squared upper-triangle pairwise distances into a compact Float32Array(N*(N-1)/2).
+ * Specialized unrolled path for D === 3 (BunDLe-Net default) avoids inner-loop overhead.
+ */
+function computeUpperSquaredDistances(points, n, dims) {
+  const m = (n * (n - 1)) / 2;
+  const upperSq = new Float32Array(m);
+  let k = 0;
+
+  if (dims === 3) {
+    for (let i = 0; i < n; i++) {
+      const i3 = i * 3;
+      const x0 = points[i3], y0 = points[i3 + 1], z0 = points[i3 + 2];
+      for (let j = i + 1; j < n; j++) {
+        const j3 = j * 3;
+        const dx = x0 - points[j3];
+        const dy = y0 - points[j3 + 1];
+        const dz = z0 - points[j3 + 2];
+        upperSq[k++] = dx * dx + dy * dy + dz * dz;
+      }
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      const iBase = i * dims;
+      for (let j = i + 1; j < n; j++) {
+        const jBase = j * dims;
+        let sum = 0;
+        for (let d = 0; d < dims; d++) {
+          const diff = points[iBase + d] - points[jBase + d];
+          sum += diff * diff;
+        }
+        upperSq[k++] = sum;
+      }
+    }
+  }
+  return upperSq;
+}
+
+/**
+ * Threshold upper-triangle squared distances at `recurrenceRate` and compute:
+ *   - binary `recurrence` Uint8Array (N * N)
+ *   - `categoryMatrix` Float64Array (C * C) over pairs from different epochs with label != 0
+ *   - `epsilon` (Euclidean threshold)
+ */
+function thresholdRecurrence(upperSq, n, pointLabels, pointCategories, pointEpochs, recurrenceRate = 0.1) {
+  // Copy only for O(M) quickselect so caller can reuse upperSq for interactive slider updates!
+  const scratch = new Float32Array(upperSq);
+  const epsSq = quantileInPlace(scratch, recurrenceRate);
+  const epsilon = Math.sqrt(Math.max(0, epsSq));
+
+  // Map unique categories -> compact 0..C-1 indices
+  const catSet = new Set();
+  for (let i = 0; i < n; i++) catSet.add(pointCategories[i]);
+  const categories = Array.from(catSet).sort((a, b) => a - b);
+  const C = categories.length;
+  const catLookup = new Map();
+  categories.forEach((c, idx) => catLookup.set(c, idx));
+
+  const ptCatIdx = new Int32Array(n);
+  const afterOnset = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    ptCatIdx[i] = catLookup.get(pointCategories[i]);
+    afterOnset[i] = pointLabels[i] !== 0 ? 1 : 0;
+  }
+
+  const recurrence = new Uint8Array(n * n);
+  const hits = new Float64Array(C * C);
+  const totals = new Float64Array(C * C);
+
+  // Diagonal: distance 0 < epsSq
+  const diagVal = epsSq > 0 ? 1 : 0;
+  for (let i = 0; i < n; i++) {
+    recurrence[i * n + i] = diagVal;
+  }
+
+  // Single symmetric pass over upper triangle (zero temporary boolean matrices)
+  let k = 0;
+  for (let i = 0; i < n; i++) {
+    const rowOff = i * n;
+    const epI = pointEpochs[i];
+    const onI = afterOnset[i];
+    const ci = ptCatIdx[i];
+    const ciRow = ci * C;
+
+    for (let j = i + 1; j < n; j++) {
+      const isRec = upperSq[k++] < epsSq ? 1 : 0;
+      if (isRec) {
+        recurrence[rowOff + j] = 1;
+        recurrence[j * n + i] = 1;
+      }
+      if (onI && afterOnset[j] && epI !== pointEpochs[j]) {
+        const cj = ptCatIdx[j];
+        if (ci === cj) {
+          totals[ciRow + cj] += 2;
+          if (isRec) hits[ciRow + cj] += 2;
+        } else {
+          totals[ciRow + cj] += 1;
+          totals[cj * C + ci] += 1;
+          if (isRec) {
+            hits[ciRow + cj] += 1;
+            hits[cj * C + ci] += 1;
+          }
+        }
+      }
+    }
+  }
+
+  const categoryMatrix = new Float64Array(C * C);
+  for (let idx = 0; idx < C * C; idx++) {
+    categoryMatrix[idx] = totals[idx] > 0 ? hits[idx] / totals[idx] : 0;
+  }
+
+  return { recurrence, categoryMatrix, categories, epsilon, epsSq };
+}
+
+/**
+ * Full recurrence computation pipeline (Node-safe & testable).
+ */
+function computeRecurrence(YInput, BInput, categoryPerEpochInput, options = {}) {
+  const {
+    epochsPerCategory = 10,
+    timeStep = 4,
+    recurrenceRate = 0.1,
+    maxPoints = 5000,
+    seed = 0,
+  } = options;
+
+  const sample = selectRecurrencePoints(YInput, BInput, categoryPerEpochInput, {
+    epochsPerCategory,
+    timeStep,
+    seed,
+  });
+  const n = sample.numberOfPoints;
+  if (n > maxPoints) {
+    throw new Error(
+      `${n} Punkte > maxPoints=${maxPoints}. epochsPerCategory verkleinern oder timeStep vergrößern.`
+    );
+  }
+  const upperSq = computeUpperSquaredDistances(sample.points, n, sample.dims);
+  const res = thresholdRecurrence(
+    upperSq, n, sample.pointLabels, sample.pointCategories, sample.pointEpochs, recurrenceRate
+  );
+  return { ...sample, ...res, upperSq };
+}
+
+/**
+ * Render interactive Recurrence Plot (left: N×N recurrence matrix + category/label strips,
+ * right: Viridis category summary matrix + live recurrence-rate slider).
+ *
+ * Accepts either:
+ *   A) Raw tensors `{ Y, B, categoryPerEpoch, stateNames, epochsPerCategory, timeStep, recurrenceRate, maxPoints, seed, title }`
+ *   B) Precomputed tensors from Python `{ points, dims, pointLabels, pointCategories, pointEpochs, epochBoundaries, recurrence, categoryMatrix, categories, epsilon, recurrenceRate, timeStep, stateNames, title }`
+ */
+function plotRecurrence(container, params) {
+  const {
+    stateNames = [],
+    epochsPerCategory = 10,
+    timeStep = 4,
+    recurrenceRate: initialRate = 0.1,
+    maxPoints = 5000,
+    seed = 0,
+    title = 'Rekurrenzanalyse des latenten Raums',
+    width: explicitWidth,
+  } = params;
+
+  const t0 = performance.now();
+
+  let n;
+  let pointLabels;
+  let pointCategories;
+  let pointEpochs;
+  let epochBoundaries;
+  let recurrence;
+  let categoryMatrix;
+  let categories;
+  let epsilon;
+  let upperSq = null;
+  let pointsData = null;
+  let pointsDims = 3;
+
+  if (params.precomputed) {
+    const p = params.precomputed;
+    pointLabels = normalizeTensor(p.pointLabels, 'int32').data;
+    pointCategories = normalizeTensor(p.pointCategories, 'int32').data;
+    pointEpochs = normalizeTensor(p.pointEpochs, 'int32').data;
+    epochBoundaries = normalizeTensor(p.epochBoundaries || [], 'float32').data;
+    recurrence = normalizeTensor(p.recurrence, 'uint8').data;
+    const cmT = normalizeTensor(p.categoryMatrix, 'float32');
+    categoryMatrix = cmT.data;
+    categories = Array.from(normalizeTensor(p.categories, 'int32').data);
+    epsilon = p.epsilon;
+    n = pointLabels.length;
+    if (p.points) {
+      const ptT = normalizeTensor(p.points, 'float32');
+      pointsData = ptT.data;
+      pointsDims = ptT.shape[1] || 3;
+    }
+  } else {
+    const computed = computeRecurrence(params.Y, params.B, params.categoryPerEpoch, {
+      epochsPerCategory,
+      timeStep,
+      recurrenceRate: initialRate,
+      maxPoints,
+      seed,
+    });
+    n = computed.numberOfPoints;
+    pointLabels = computed.pointLabels;
+    pointCategories = computed.pointCategories;
+    pointEpochs = computed.pointEpochs;
+    epochBoundaries = computed.epochBoundaries;
+    recurrence = computed.recurrence;
+    categoryMatrix = computed.categoryMatrix;
+    categories = computed.categories;
+    epsilon = computed.epsilon;
+    upperSq = computed.upperSq;
+  }
+
+  let currentRate = initialRate;
+  const computeMs = performance.now() - t0;
+
+  // Color LUTs
+  const nCatTotal = Math.max(stateNames.length, (categories[categories.length - 1] || 0) + 1);
+  const catLut = buildCategoryLUT(nCatTotal, true);
+  const viridisLut = getViridisLUT();
+  const WHITE = packRGBA(255, 255, 255, 255);
+  const DARK = packRGBA(24, 24, 27, 255);
+
+  function buildMatrixBuffer(recArr) {
+    return createBufferCanvas(n, n, (pix) => {
+      const len = n * n;
+      for (let i = 0; i < len; i++) {
+        pix[i] = recArr[i] ? DARK : WHITE;
+      }
+    });
+  }
+
+  let matrixBuf = buildMatrixBuffer(recurrence);
+  const topStripBuf = createBufferCanvas(n, 1, (pix) => {
+    for (let i = 0; i < n; i++) {
+      const c = pointCategories[i];
+      pix[i] = catLut[(c >= 0 && c < catLut.length) ? c : 0];
+    }
+  });
+  const leftStripBuf = createBufferCanvas(1, n, (pix) => {
+    for (let i = 0; i < n; i++) {
+      const c = pointLabels[i];
+      pix[i] = catLut[(c >= 0 && c < catLut.length) ? c : 0];
+    }
+  });
+
+  // UI Layout
+  const { card, controls, perfBadge } = createCard(container, title);
+  const wrap = document.createElement('div');
+  wrap.className = 'bnp-canvas-wrap';
+  card.appendChild(wrap);
+
+  const tooltip = document.createElement('div');
+  tooltip.className = 'bnp-tooltip';
+  wrap.appendChild(tooltip);
+
+  const width = explicitWidth || Math.max(820, Math.min(1260, wrap.clientWidth || 1060));
+  const matrixSize = Math.min(480, Math.floor(width * 0.48));
+  const stripThick = 16;
+  const stripGap = 4;
+  const padL = 44;
+  const padT = 36;
+  const padB = 56;
+  const gapMid = 104;
+  const sumSize = Math.min(340, Math.max(210, width - padL - stripThick - stripGap - matrixSize - gapMid - 86));
+  const totalHeight = Math.max(padT + stripThick + stripGap + matrixSize + padB, padT + sumSize + 120);
+
+  const matBox = {
+    x: padL + stripThick + stripGap,
+    y: padT + stripThick + stripGap,
+    w: matrixSize,
+    h: matrixSize,
+  };
+  const topStripBox = { x: matBox.x, y: padT, w: matrixSize, h: stripThick };
+  const leftStripBox = { x: padL, y: matBox.y, w: stripThick, h: matrixSize };
+  const sumBox = {
+    x: matBox.x + matBox.w + gapMid,
+    y: matBox.y + Math.max(0, Math.floor((matrixSize - sumSize) / 2) - 18),
+    w: sumSize,
+    h: sumSize,
+  };
+
+  const { canvas, ctx } = createHiDPICanvas(width, totalHeight);
+  wrap.appendChild(canvas);
+
+  // Category legend below
+  if (stateNames.length > 0) {
+    const colors = categoryColors(stateNames.length, true);
+    const leg = document.createElement('div');
+    leg.className = 'bnp-legend';
+    for (let i = 0; i < stateNames.length; i++) {
+      const item = document.createElement('span');
+      item.className = 'bnp-legend-item';
+      const sw = document.createElement('span');
+      sw.className = 'bnp-swatch';
+      sw.style.background = colors[i];
+      item.appendChild(sw);
+      item.appendChild(document.createTextNode(stateNames[i]));
+      leg.appendChild(item);
+    }
+    card.appendChild(leg);
+  }
+
+  // Interactive zoom window on recurrence matrix [vStart, vEnd]
+  let vStart = 0;
+  let vEnd = n;
+
+  function render() {
+    const f0 = performance.now();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, totalHeight);
+
+    const span = Math.max(1, vEnd - vStart);
+
+    // 1) Recurrence matrix & strips
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(matrixBuf, vStart, vStart, span, span, matBox.x, matBox.y, matBox.w, matBox.h);
+    ctx.drawImage(topStripBuf, vStart, 0, span, 1, topStripBox.x, topStripBox.y, topStripBox.w, topStripBox.h);
+    ctx.drawImage(leftStripBuf, 0, vStart, 1, span, leftStripBox.x, leftStripBox.y, leftStripBox.w, leftStripBox.h);
+    ctx.restore();
+
+    // Epoch boundaries on recurrence matrix
+    if (epochBoundaries.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(37, 99, 235, 0.28)';
+      ctx.lineWidth = 0.6;
+      ctx.beginPath();
+      for (let i = 0; i < epochBoundaries.length; i++) {
+        const b = epochBoundaries[i];
+        if (b < vStart || b > vEnd) continue;
+        const frac = (b - vStart) / span;
+        const px = matBox.x + frac * matBox.w;
+        const py = matBox.y + frac * matBox.h;
+        ctx.moveTo(px, matBox.y); ctx.lineTo(px, matBox.y + matBox.h);
+        ctx.moveTo(matBox.x, py); ctx.lineTo(matBox.x + matBox.w, py);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Borders
+    ctx.strokeStyle = '#9ca3af';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(matBox.x + 0.5, matBox.y + 0.5, matBox.w - 1, matBox.h - 1);
+    ctx.strokeRect(topStripBox.x + 0.5, topStripBox.y + 0.5, topStripBox.w - 1, topStripBox.h - 1);
+    ctx.strokeRect(leftStripBox.x + 0.5, leftStripBox.y + 0.5, leftStripBox.w - 1, leftStripBox.h - 1);
+
+    // Left panel titles & axis labels
+    ctx.fillStyle = '#111827';
+    ctx.font = '600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(
+      `Rekurrenzmatrix, ε = ${epsilon.toFixed(3)} (Rate ${(currentRate * 100).toFixed(0)}%)`,
+      matBox.x + matBox.w / 2,
+      topStripBox.y - 7
+    );
+
+    ctx.fillStyle = '#374151';
+    ctx.font = '11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textBaseline = 'top';
+    ctx.fillText(
+      `Zustand j (sortiert nach Kategorie, jeder ${timeStep}. Zeitpunkt)`,
+      matBox.x + matBox.w / 2,
+      matBox.y + matBox.h + 10
+    );
+
+    ctx.save();
+    ctx.translate(16, matBox.y + matBox.h / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('Zustand i', 0, 0);
+    ctx.restore();
+
+    // 2) Right panel: Category summary heatmap
+    const C = categories.length;
+    let cMin = Infinity, cMax = -Infinity;
+    for (let i = 0; i < C * C; i++) {
+      const v = categoryMatrix[i];
+      if (v < cMin) cMin = v;
+      if (v > cMax) cMax = v;
+    }
+    if (!Number.isFinite(cMin)) { cMin = 0; cMax = 1; }
+    const cSpan = (cMax - cMin) || 1;
+    const cellW = sumBox.w / Math.max(1, C);
+    const cellH = sumBox.h / Math.max(1, C);
+
+    ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (let r = 0; r < C; r++) {
+      for (let col = 0; col < C; col++) {
+        const val = categoryMatrix[r * C + col];
+        const lutIdx = Math.max(0, Math.min(255, Math.round(((val - cMin) / cSpan) * 255)));
+        const [cr, cg, cb] = unpackRGB(viridisLut[lutIdx]);
+        const cx = sumBox.x + col * cellW;
+        const cy = sumBox.y + r * cellH;
+        ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
+        ctx.fillRect(cx, cy, cellW + 0.5, cellH + 0.5);
+
+        // Perceptual luminance for contrast-aware cell annotation
+        const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
+        ctx.fillStyle = lum > 155 ? '#111827' : '#ffffff';
+        ctx.fillText(val.toFixed(2), cx + cellW / 2, cy + cellH / 2);
+      }
+    }
+
+    ctx.strokeStyle = '#9ca3af';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(sumBox.x + 0.5, sumBox.y + 0.5, sumBox.w - 1, sumBox.h - 1);
+
+    // Category axis labels on summary heatmap
+    ctx.fillStyle = '#374151';
+    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    for (let i = 0; i < C; i++) {
+      const name = stateNames[categories[i]] || `Kat ${categories[i]}`;
+      // Y labels (left of summary heatmap)
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(name, sumBox.x - 7, sumBox.y + (i + 0.5) * cellH);
+
+      // X labels (rotated 45 deg below summary heatmap)
+      ctx.save();
+      ctx.translate(sumBox.x + (i + 0.5) * cellW, sumBox.y + sumBox.h + 8);
+      ctx.rotate(-Math.PI / 4);
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(name, 0, 0);
+      ctx.restore();
+    }
+
+    ctx.fillStyle = '#111827';
+    ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('Mittlere Rekurrenzrate zwischen Kategorien', sumBox.x + sumBox.w / 2, sumBox.y - 20);
+    ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.fillStyle = '#6b7280';
+    ctx.fillText('(verschiedene Epochen, nach Bildbeginn)', sumBox.x + sumBox.w / 2, sumBox.y - 6);
+
+    drawColorbar(ctx, viridisLut, sumBox.x + sumBox.w + 12, sumBox.y, 14, sumBox.h, cMin, cMax);
+
+    const drawMs = performance.now() - f0;
+    perfBadge.textContent = `${n}×${n} Punkte · Calc ${computeMs.toFixed(1)} ms · Draw ${drawMs.toFixed(1)} ms`;
+  }
+
+  // Controls (including live recurrence-rate slider when distances are available/computable!)
+  if (upperSq || pointsData) {
+    const rateLabel = document.createElement('label');
+    rateLabel.className = 'bnp-slider-label';
+    const rateText = document.createElement('span');
+    rateText.textContent = `Rate: ${(currentRate * 100).toFixed(0)}%`;
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = '0.01';
+    slider.max = '0.40';
+    slider.step = '0.01';
+    slider.value = String(currentRate);
+    slider.style.width = '90px';
+    slider.oninput = () => {
+      currentRate = parseFloat(slider.value);
+      rateText.textContent = `Rate: ${(currentRate * 100).toFixed(0)}%`;
+      if (!upperSq && pointsData) {
+        upperSq = computeUpperSquaredDistances(pointsData, n, pointsDims);
+      }
+      const updated = thresholdRecurrence(
+        upperSq, n, pointLabels, pointCategories, pointEpochs, currentRate
+      );
+      recurrence = updated.recurrence;
+      categoryMatrix = updated.categoryMatrix;
+      epsilon = updated.epsilon;
+      matrixBuf = buildMatrixBuffer(recurrence);
+      render();
+    };
+    rateLabel.appendChild(rateText);
+    rateLabel.appendChild(slider);
+    controls.appendChild(rateLabel);
+  }
+
+  const resetBtn = document.createElement('button');
+  resetBtn.className = 'bnp-btn';
+  resetBtn.textContent = 'Reset Zoom';
+  resetBtn.onclick = () => { vStart = 0; vEnd = n; render(); };
+
+  const pngBtn = document.createElement('button');
+  pngBtn.className = 'bnp-btn';
+  pngBtn.textContent = 'PNG';
+  pngBtn.onclick = () => exportCanvasPNG(canvas, 'recurrence_plot.png');
+
+  controls.appendChild(perfBadge);
+  controls.appendChild(resetBtn);
+  controls.appendChild(pngBtn);
+
+  // Hover & zoom on recurrence matrix and summary heatmap
+  canvas.addEventListener('mousemove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+
+    if (mx >= matBox.x && mx <= matBox.x + matBox.w && my >= matBox.y && my <= matBox.y + matBox.h) {
+      const span = vEnd - vStart;
+      const j = Math.max(0, Math.min(n - 1, Math.floor(vStart + ((mx - matBox.x) / matBox.w) * span)));
+      const i = Math.max(0, Math.min(n - 1, Math.floor(vStart + ((my - matBox.y) / matBox.h) * span)));
+      const rec = recurrence[i * n + j] ? 'Ja (rekurrent)' : 'Nein';
+      const catI = stateNames[pointCategories[i]] || `Kat ${pointCategories[i]}`;
+      const catJ = stateNames[pointCategories[j]] || `Kat ${pointCategories[j]}`;
+      const lblI = stateNames[pointLabels[i]] || `Lbl ${pointLabels[i]}`;
+      tooltip.textContent = `i=${i} (Ep ${pointEpochs[i]}, ${catI}, Label: ${lblI})\nj=${j} (Ep ${pointEpochs[j]}, ${catJ})\nRekurrent: ${rec}`;
+      tooltip.style.display = 'block';
+      tooltip.style.left = `${Math.min(width - 240, mx + 12)}px`;
+      tooltip.style.top = `${Math.max(4, my - 12)}px`;
+    } else if (mx >= sumBox.x && mx <= sumBox.x + sumBox.w && my >= sumBox.y && my <= sumBox.y + sumBox.h) {
+      const C = categories.length;
+      const col = Math.max(0, Math.min(C - 1, Math.floor(((mx - sumBox.x) / sumBox.w) * C)));
+      const row = Math.max(0, Math.min(C - 1, Math.floor(((my - sumBox.y) / sumBox.h) * C)));
+      const nameA = stateNames[categories[row]] || `Kat ${categories[row]}`;
+      const nameB = stateNames[categories[col]] || `Kat ${categories[col]}`;
+      const val = categoryMatrix[row * C + col];
+      tooltip.textContent = `${nameA} ↔ ${nameB}\nMittlere Rekurrenzrate: ${(val * 100).toFixed(2)}%`;
+      tooltip.style.display = 'block';
+      tooltip.style.left = `${Math.min(width - 210, mx + 12)}px`;
+      tooltip.style.top = `${Math.max(4, my - 12)}px`;
+    } else {
+      tooltip.style.display = 'none';
+    }
+  });
+
+  canvas.addEventListener('mouseleave', () => {
+    tooltip.style.display = 'none';
+  });
+
+  canvas.addEventListener('wheel', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    if (mx < matBox.x || mx > matBox.x + matBox.w || my < matBox.y || my > matBox.y + matBox.h) return;
+    e.preventDefault();
+    const frac = ((mx - matBox.x) / matBox.w + (my - matBox.y) / matBox.h) * 0.5;
+    const center = vStart + frac * (vEnd - vStart);
+    const factor = e.deltaY < 0 ? 0.78 : 1.28;
+    const newSpan = Math.max(20, Math.min(n, (vEnd - vStart) * factor));
+    vStart = Math.max(0, center - frac * newSpan);
+    vEnd = Math.min(n, vStart + newSpan);
+    if (vEnd - vStart < newSpan) vStart = Math.max(0, vEnd - newSpan);
+    render();
+  }, { passive: false });
+
+  render();
+
+  return {
+    canvas,
+    render,
+    recurrence,
+    categoryMatrix,
+    categories,
+    epsilon,
+    elapsedMs: performance.now() - t0,
+  };
+}
+
+
+global.BunDLePlots = { SEABORN_DEEP: SEABORN_DEEP, SEABORN_PASTEL: SEABORN_PASTEL, categoryColors: categoryColors, plotLoss: plotLoss, plottingNeuronalBehavioural: plottingNeuronalBehavioural, plotLatentTimeseries: plotLatentTimeseries, plotPs_: plotPs_, plotPhaseSpace: plotPhaseSpace, plotMeanTrajectories: plotMeanTrajectories, rotatingPlot: rotatingPlot, selectRecurrencePoints: selectRecurrencePoints, computeRecurrence: computeRecurrence, plotRecurrence: plotRecurrence };
+})(typeof window !== 'undefined' ? window : globalThis);
+</script>
+<script>
+(function() {
+  const entries = [{"fn":"plotLoss","params":{"historyPerEpoch":{"__typed__":"float32","shape":[11,4],"data":"t13JPxUFeT5+hco/ZalSPlgpwD+X4ZQ+/s3BP5vWfD7oe7E/Ek+xPpOIsz94Np0+q4+qP6souj4uCq0/m1aiPkmkpz8+FME+G1eqP4tApj4u7KU/4BjFPt1JqT9/4ag+gEukP4PYyD65rKg/ioOrPr6Aoj/ruM0+qM+nP/8Crj52GKE/QY3SPu/Opz8D968+q8ufPzA91z5ZGqg/fSexPoJonj8b9to+FkqoP6R7sD4="},"allLosses":{"__typed__":"float32","shape":[4056,3],"data":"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"},"chanceLoss":1.6006843088771008,"numberOfTargetCategories":5,"chanceAccuracy":0.2127659574468085,"gamma":0.5,"title":"Trainingsverlauf (Loss & Genauigkeit)"}}];
+  const root = document.getElementById('bnp-root');
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const host = document.createElement('div');
+    host.id = 'bnp-plot-' + i;
+    root.appendChild(host);
+    const fn = window.BunDLePlots[entry.fn];
+    if (typeof fn === 'function') {
+      fn(host, entry.params);
+    }
+  }
+})();
+</script>
+</body>
+</html>
