@@ -36,7 +36,7 @@ class BunDLeNet(Model):
                 layers.Dropout(0.3),
                 layers.Dense(32, activation="relu", kernel_regularizer=reg),
                 #layers.Dropout(0.3),
-                layers.Dense(latent_dim, activation="linear", kernel_regularizer=reg),
+                layers.Dense(latent_dim, activation="linear"),
                 layers.GaussianNoise(0.03),
             ]
         )

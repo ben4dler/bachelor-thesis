@@ -73,6 +73,15 @@ for fold in range(4):
         processed_data_storage.read_subjects_from_range(SUBJECTS_RANGE, fold=fold)
     )
 
+    # Uncomment to exclude label 0
+    """
+    post_onset = labels_train[0] != 0
+    X_train = X_train[:, :, post_onset]
+    X_test = X_test[:, :, post_onset]
+    labels_train = labels_train[:, post_onset]
+    labels_test = labels_test[:, post_onset]
+    """
+
     targets = labels_test[:, WINDOW_LENGTH:]
     _, counts = np.unique(targets, return_counts=True)
     total_counts += counts
@@ -163,7 +172,7 @@ plot_latent_timeseries(Y_pca, B_train, state_names, max_epochs=20, title="PCA de
 ### Recurrence plot analysis of embedding
 # Nur eine Stichprobe: pro Kategorie 10 Epochen, jeder 4. Zeitpunkt
 # -> 4 * 10 * 27 = 1080 Zustände, Distanzmatrix ca. 9 MB statt (Epochen*Zeit)^2.
-'''
+
 recurrence_train, category_recurrence_train, epsilon_train = plot_recurrence(
     Y_train, B_train, category_per_epoch_all_subs_train, state_names,
     epochs_per_category=10, time_step=4, recurrence_rate=0.1,
@@ -174,4 +183,4 @@ recurrence_test, category_recurrence_test, epsilon_test = plot_recurrence(
     epochs_per_category=10, time_step=4, recurrence_rate=0.1,
     title="Rekurrenzanalyse des latenten Raums (Test)",
 )
-'''
+
