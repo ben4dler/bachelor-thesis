@@ -100,6 +100,8 @@ class ProcessedDataStorage:
         labels_test = np.concatenate(labels_test, axis=0)
         category_per_epoch_all_subs_train = np.concatenate(category_per_epoch_all_subs_train, axis=0)
         category_per_epoch_all_subs_test = np.concatenate(category_per_epoch_all_subs_test, axis=0)
+        
+        return X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, category_per_epoch_all_subs_test
 
     def read_all_subjects(self, fold=0):
         X_train = []
