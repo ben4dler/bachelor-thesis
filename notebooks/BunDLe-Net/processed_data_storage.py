@@ -101,6 +101,42 @@ class ProcessedDataStorage:
         category_per_epoch_all_subs_train = np.concatenate(category_per_epoch_all_subs_train, axis=0)
         category_per_epoch_all_subs_test = np.concatenate(category_per_epoch_all_subs_test, axis=0)
 
+    def read_all_subjects(self, fold=0):
+        X_train = []
+        X_test = []
+        labels_train = []
+        labels_test = []
+        category_per_epoch_all_subs_train = []
+        category_per_epoch_all_subs_test = []
+
+        subjects = [s for s in range(101,122) if s != 106] + list(range(201,223))
+        for subject in subjects:
+            if subject == 106:
+                continue
+            
+            values = self.load_subject(subject)
+            X = values[0]
+            labels = values[1]
+            categories = values[2]
+            fold_ids = values[3]
+            test_mask = fold_ids == fold
+            train_mask = ~test_mask
+
+            X_sub_train, X_sub_test = self.preprocessor.scale(X[train_mask], X[test_mask])
+
+            X_train.append(X_sub_train)
+            X_test.append(X_sub_test)
+            labels_train.append(labels[train_mask])
+            labels_test.append(labels[test_mask])
+            category_per_epoch_all_subs_train.append(categories[train_mask])
+            category_per_epoch_all_subs_test.append(categories[test_mask])
+
+        X_train = np.concatenate(X_train, axis=0)
+        X_test = np.concatenate(X_test, axis=0)
+        labels_train = np.concatenate(labels_train, axis=0)
+        labels_test = np.concatenate(labels_test, axis=0)
+        category_per_epoch_all_subs_train = np.concatenate(category_per_epoch_all_subs_train, axis=0)
+        category_per_epoch_all_subs_test = np.concatenate(category_per_epoch_all_subs_test, axis=0)
         return X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, category_per_epoch_all_subs_test
 
     def save_subject(self, subject, X, labels, category_per_epoch, image_numbers, fold_ids):

@@ -70,7 +70,7 @@ all_losses = []
 for fold in range(4):
     print(f"\n=== Fold {fold + 1}/4 ===")
     X_train, X_test, labels_train, labels_test, category_per_epoch_all_subs_train, category_per_epoch_all_subs_test = (
-        processed_data_storage.read_subjects_from_range(SUBJECTS_RANGE, fold=fold)
+        processed_data_storage.read_all_subjects(fold=fold)
     )
 
     # Uncomment to exclude label 0
@@ -105,6 +105,7 @@ for fold in range(4):
         random,
         N_EPOCHS
     )
+
     history_per_fold.append(history_per_epoch_per_fold)
     all_losses.append(all_losses_per_fold)
 
