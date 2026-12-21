@@ -47,7 +47,7 @@ class BunDLeTrainer:
         best_test_loss = float("inf")
         best_weights = None
         epochs_without_improvement = 0
-        patience = 3
+        patience = 4
 
         for training_epoch in range(n_epochs):
             shuffled_order = random.permutation(len(epoch_numbers))
