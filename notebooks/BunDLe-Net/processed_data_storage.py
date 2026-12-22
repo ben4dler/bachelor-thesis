@@ -25,8 +25,8 @@ class ProcessedDataStorage:
             if sub > 21:
                 break
             subject = sub + 100
-            if subject == 106:
-                continue
+            #if subject == 106:
+            #    continue
             subject = str(subject)
             raw, _, _ = self.data_reader.read_data(
                 subject=str(subject),
