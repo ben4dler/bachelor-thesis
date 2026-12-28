@@ -101,3 +101,5 @@ theory/LaTeX/Bachelor Template/BSc_Latex_Template.toc
 theory/LaTeX/Bachelor Template/BSc_Latex_Template.synctex.gz
 notebooks/BunDLe-Net/figures/js_plots/*.html
 notebooks/BunDLe-Net/figures/js_plots/*
+theory/LaTeX/Bachelor Template/BSc_Latex_Template.bbl
+.gitignore
