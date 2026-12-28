@@ -102,3 +102,4 @@ notebooks/BunDLe-Net/figures/js_plots/*.html
 notebooks/BunDLe-Net/figures/js_plots/*
 theory/LaTeX/Bachelor Template/BSc_Latex_Template.bbl
 .gitignore
+theory/LaTeX/Bachelor Template/BSc_Latex_Template.blg
