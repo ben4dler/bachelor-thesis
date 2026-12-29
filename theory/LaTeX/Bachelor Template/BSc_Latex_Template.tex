@@ -63,22 +63,33 @@
 \pagebreak
 
 \begin{abstract}
-       BunDLe-Net is a novel way to approach analysis of neural data. It uses a supervised dimensionality reduction technique to produce a high level Markovian view
-       on the data, with which the model can then predict the next stimulus.
-       As BunDLe-Net was originally only tested on the calcium imaging data from the nematode \textit{C. elegans}, it remains unknown if it can be fitted to human brain recordings. In this thesis, we explore this by applying BunDLe-Net to electroencephalography (EEG) data
+       BunDLe-Net is a novel way to approach analysis of neural data. It uses a supervised dimensionality reduction technique to produce a high-level Markovian view
+       of the data, with which the model can then predict future stimulus or behavioural states.
+       As BunDLe-Net was originally only tested on calcium imaging data from the nematode \textit{C. elegans}, it remains unknown if it can be fitted to human brain recordings. In this thesis, we explore this by applying BunDLe-Net to electroencephalography (EEG) data
        to find age-related delays and dedifferentiation in high-level visual representations.
-       The data comes from EEG recordings of 43 participants grouped into 21 younger (19--33 years) and 22 older participants (60--73 years), viewing 64 images from four categories (16 per category).
-       After running the data through a minimal preprocessing pipeline, we trained BunDLe-Net separately on the younger and older groups, to compare the latent space produced by the model.
-       Compared to classical time-resolved decoding and dimensionality reduction techniques, the model can successfully reproduce the age-related delay in the data.
-       Using a coordinate-invariant measure, we could not find the dedifferentiation effect in the latent space.
-       This result shows that BunDLe-Net is valid for capturing temporal dynamics in human EEG-Data, but has limitations in reflecting more subtle neural behaviour, like the dedifferentiation.
+       The data comes from EEG recordings of 43 participants grouped into 21 younger (19--33 years) and 22 older (60--73 years) adults, viewing 64 images from four categories (16 per category).
+       After running the data through a minimal preprocessing pipeline, we trained BunDLe-Net separately on the younger and older groups to compare the latent space produced by the model.
+       Consistent with classical time-resolved decoding and dimensionality reduction techniques, the model can successfully reproduce the age-related delay in the data.
+       However, using a coordinate-invariant measure, we do not find the dedifferentiation effect in the latent space.
+       Theses results show that BunDLe-Net is valid for capturing temporal dynamics in human EEG data, but has limitations in reflecting more subtle neural behaviour, such as dedifferentiation.
 \end{abstract}
+
 \pagebreak
+
 \section{Motivation}      % Produces section heading.  Lower-level
 % sections are begun with similar 
 % \subsection and \subsubsection commands.
-
-
+Our work explores the possibility of applying BunDLe-Net on noisy, human EEG data. In constrat to traditional dimensionality reduction techniques, 
+BunDLe-Net only learns the parts of the data that are relevant to decoding behaviour or stimulus~\cite{Kumar2023.08.08.551978}. Brain recordings are high dimensional and contain 
+unwanted signals that do not contribute to the decoding task. These signals can be small muscle and eye movements, as well as general background noise
+and always exist in EEG recordings~(INSERT CITATION). A robust preprocessing pipeline can help with reducing this noise, but may also affect the data we want to analyse~(INSERT CITATION). 
+Conventional unsupervised methods such as Principal Component Analysis (PCA), t-SNE and autoencoders are well suited for variance preservation and signal reconstruction~(INSERT CITATION) and
+supervised methods such as Linear Discriminant Analysis (LDA) are good for point-wise classification~(INSERT CITATION). Although these techniques are well established in EEG analysis and research, none of them 
+have the means to ignore the noise or produce a nonlinear, temporal state space~(INSERT CITATION).
+BunDLe-Net solves this problem by applying a behavioural prediciton loss as well as a Markovian loss. This forces the model to encode all behaviourally relevant information while preserving the low 
+dimensional dynamics~\cite{Kumar2023.08.08.551978}. 
+So far the model has only been used in invasive animal recordings such as \textit{C. elegans} calcium imaging data and rodent spiking data~\cite{Kumar2023.08.08.551978}.
+We aim to close this gap, by using data 
 
 \section{Displayed Text}
 
