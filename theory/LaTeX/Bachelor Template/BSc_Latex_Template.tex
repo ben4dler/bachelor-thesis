@@ -79,19 +79,19 @@
 \section{Motivation}      % Produces section heading.  Lower-level
 % sections are begun with similar 
 % \subsection and \subsubsection commands.
-Our work explores the possibility of applying BunDLe-Net on noisy, human EEG data. In constrat to traditional dimensionality reduction techniques, 
-BunDLe-Net only learns the parts of the data that are relevant to decoding behaviour or stimulus~\cite{Kumar2023.08.08.551978}. Brain recordings are high dimensional and contain 
+Our work explores the possibility of applying BunDLe-Net on noisy human EEG data. In contrast to traditional dimensionality reduction techniques,
+BunDLe-Net only learns the parts of the data that are relevant to decoding behaviour or stimulus~\cite{Kumar2023.08.08.551978}. Brain recordings are high-dimensional and contain
 unwanted signals that do not contribute to the decoding task. These signals can be small muscle and eye movements, as well as general background noise
-and always exist in EEG recordings~(INSERT CITATION). A robust preprocessing pipeline can help with reducing this noise, but may also affect the data we want to analyse~(INSERT CITATION). 
-Conventional unsupervised methods such as Principal Component Analysis (PCA), t-SNE and autoencoders are well suited for variance preservation and signal reconstruction~(INSERT CITATION) and
-supervised methods such as Linear Discriminant Analysis (LDA) are good for point-wise classification~(INSERT CITATION). Although these techniques are well established in EEG analysis and research, none of them 
-have the means to ignore the noise or produce a nonlinear, temporal state space~(INSERT CITATION).
-BunDLe-Net solves this problem by applying a behavioural prediciton loss as well as a Markovian loss. This forces the model to encode all behaviourally relevant information while preserving the low 
-dimensional dynamics~\cite{Kumar2023.08.08.551978}. 
-So far the model has only been used in invasive animal recordings such as \textit{C. elegans} calcium imaging data and rodent spiking data~\cite{Kumar2023.08.08.551978}.
-We aim to close this gap, by using data 
+and always exist in EEG recordings~\cite{steven_j_luck_introduction_2014}. A robust preprocessing pipeline can help with reducing this noise, but may also affect the data we want to analyse~\cite{delorme_eeg_2023}\cite{robbinsHowSensitiveAre2020}.
+Conventional unsupervised methods such as Principal Component Analysis (PCA), t-SNE and autoencoders are well suited for variance preservation, neighbourhood structure and signal reconstruction~\cite{cunningham_dimensionality_2014} and
+supervised methods such as Linear Discriminant Analysis (LDA) are good for point-wise classification~\cite{10.1162/jocn_a_01068}. Although these techniques are well established in EEG analysis and research, none of them
+have the means to ignore the noise and produce a nonlinear, temporal state space.
+BunDLe-Net addresses this problem by applying a behavioural prediction loss as well as a Markovian loss. This forces the model to encode all behaviourally relevant information while preserving the low-dimensional dynamics.
+So far the model has only been used in invasive animal studies such as \textit{C. elegans} calcium imaging and rodent spiking data~\cite{Kumar2023.08.08.551978}.
+We aim to close this gap by analysing EEG recordings from 43 healthy adults, grouped into 21 younger (19--33 years) and 22 older (60--73 years) participants doing image recognition tasks on
+64 images from four categories~\cite{HAUPT20252112}. This allows us to find age-related differences between those two groups that are present in the latent space which the model produces.
 
-\section{Displayed Text}
+\section{Related Work}
 
 Text is displayed by indenting it from the left
 margin.  Quotations are commonly displayed.  There

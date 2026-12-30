@@ -1,46 +1,51 @@
-This is BibTeX, Version 0.99e (TeX Live 2026/Homebrew)
+This is BibTeX, Version 0.99d (TeX Live 2025/Debian)
 Capacity: max_strings=200000, hash_size=200000, hash_prime=170003
 The top-level auxiliary file: BSc_Latex_Template.aux
 The style file: acm.bst
 Database file #1: BSc_Latex_Template.bib
-You've used 1 entry,
+Warning--empty journal in cunningham_dimensionality_2014
+Warning--empty journal in delorme_eeg_2023
+Warning--empty journal in robbinsHowSensitiveAre2020
+Warning--empty year in steven_j_luck_introduction_2014
+You've used 7 entries,
             2253 wiz_defined-function locations,
-            533 strings with 4152 characters,
-and the built_in function-call counts, 319 in all, are:
-= -- 26
-> -- 22
+            573 strings with 5212 characters,
+and the built_in function-call counts, 2244 in all, are:
+= -- 216
+> -- 109
 < -- 0
-+ -- 9
-- -- 8
-* -- 26
-:= -- 63
-add.period$ -- 3
-call.type$ -- 1
-change.case$ -- 7
++ -- 46
+- -- 38
+* -- 179
+:= -- 385
+add.period$ -- 21
+call.type$ -- 7
+change.case$ -- 40
 chr.to.int$ -- 0
-cite$ -- 1
-duplicate$ -- 9
-empty$ -- 20
-format.name$ -- 8
-if$ -- 59
+cite$ -- 11
+duplicate$ -- 64
+empty$ -- 166
+format.name$ -- 38
+if$ -- 445
 int.to.chr$ -- 0
-int.to.str$ -- 1
-missing$ -- 1
-newline$ -- 8
-num.names$ -- 2
-pop$ -- 6
+int.to.str$ -- 7
+missing$ -- 8
+newline$ -- 38
+num.names$ -- 14
+pop$ -- 40
 preamble$ -- 1
-purify$ -- 6
+purify$ -- 33
 quote$ -- 0
-skip$ -- 6
+skip$ -- 33
 stack$ -- 0
-substring$ -- 5
-swap$ -- 2
+substring$ -- 167
+swap$ -- 11
 text.length$ -- 0
 text.prefix$ -- 0
 top$ -- 0
-type$ -- 4
-warning$ -- 0
-while$ -- 2
-width$ -- 2
-write$ -- 11
+type$ -- 26
+warning$ -- 4
+while$ -- 21
+width$ -- 8
+write$ -- 68
+(There were 4 warnings)
